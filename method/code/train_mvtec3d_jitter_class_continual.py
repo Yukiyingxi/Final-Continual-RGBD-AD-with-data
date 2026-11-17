@@ -43,7 +43,19 @@ from utils import (
     global_cosine_hm_percent,
 )
 
+# eyeCandies
+# CATEGORIES = [
+#     "CandyCane", "ChocolateCookie", "ChocolatePraline", "Confetto", "GummyBear", "HazelnutTruffle",
+#     "LicoriceSandwich", "Lollipop", "Marshmallow", "PeppermintCandy",
+# ]
+# SETTING_TASKS = {
+#     "10-0": [CATEGORIES],
+#     "9-1": [CATEGORIES[:9], CATEGORIES[9:]],
+#     "6-4": [CATEGORIES[:6], CATEGORIES[6:]],
+#     "6-1x4": [CATEGORIES[:6], ["LicoriceSandwich"], ["Lollipop"], ["Marshmallow"], ["PeppermintCandy"]],
+# }
 
+#MVTec3D
 CATEGORIES = [
     "bagel", "cable_gland", "carrot", "cookie", "dowel", "foam",
     "peach", "potato", "rope", "tire",
@@ -54,6 +66,8 @@ SETTING_TASKS = {
     "6-4": [CATEGORIES[:6], CATEGORIES[6:]],
     "6-1x4": [CATEGORIES[:6], ["peach"], ["potato"], ["rope"], ["tire"]],
 }
+
+
 CLASS_TO_INDEX = {name: index for index, name in enumerate(CATEGORIES)}
 
 
@@ -208,8 +222,22 @@ def build_optimizer(parameters, args, total_iters):
     return optimizer, scheduler
 
 
-def train_stage(model, parameters, bank, datasets, current, seen, stage, total_iters, args, logger):
-    generator = torch.Generator().manual_seed(args.seed + stage * 997)
+def train_stage(
+    model,
+    parameters,
+    bank,
+    datasets,
+    current,
+    seen,
+    stage,
+    total_iters,
+    args,
+    logger,
+):
+    generator = torch.Generator().manual_seed(
+        args.seed + stage * 997
+    )
+
     loader = DataLoader(
         ConcatDataset(datasets),
         batch_size=args.batch_size,
@@ -220,56 +248,214 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
         drop_last=True,
         persistent_workers=args.workers > 0,
     )
-    optimizer, scheduler = build_optimizer(parameters, args, total_iters)
-    classifier_anchor = model.classifier.weight.detach().clone()
-    allowed_rows = torch.zeros(len(CATEGORIES), dtype=torch.bool, device=args.device)
-    allowed_rows[[CLASS_TO_INDEX[name] for name in current]] = True
+    if len(loader) == 0:
+        raise ValueError(
+            f"Stage {stage} has {len(loader.dataset)} training samples and cannot "
+            f"form a full batch of size {args.batch_size}"
+        )
+
+    optimizer, scheduler = build_optimizer(
+        parameters,
+        args,
+        total_iters,
+    )
+
+    classifier_anchor = (
+        model.classifier.weight.detach().clone()
+    )
+
+    allowed_rows = torch.zeros(
+        len(CATEGORIES),
+        dtype=torch.bool,
+        device=args.device,
+    )
+
+    allowed_rows[
+        [CLASS_TO_INDEX[name] for name in current]
+    ] = True
+
+    # 只有增量阶段才有历史子空间
     if stage > 0:
         if bank is None:
-            raise AssertionError("incremental stage requires a populated joint null-space bank")
+            raise AssertionError(
+                "incremental stage requires a populated "
+                "joint null-space bank"
+            )
+
+        # 保存本阶段开始时的参数，后续正则累计更新 W-W_anchor
         bank.set_stage_anchor()
 
-    iteration = epoch = 0
-    maxima = {"cfns_left": 0.0, "cfns_right": 0.0, "dsns_block": 0.0}
+    iteration = 0
+    epoch = 0
+
+    maxima = {
+        "cfns_left": 0.0,
+        "cfns_right": 0.0,
+        "dsns_block": 0.0,
+    }
+
     while iteration < total_iters:
         model.train()
+
         for image, _, _, _, labels in loader:
-            image = image.to(args.device, non_blocking=True)
-            labels = labels.to(args.device, non_blocking=True)
-            loss, reconstruction, classification, output = compute_loss(
-                model, image, labels, seen, iteration, args
+            image = image.to(
+                args.device,
+                non_blocking=True,
             )
+            labels = labels.to(
+                args.device,
+                non_blocking=True,
+            )
+
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(parameters, max_norm=0.1)
-            optimizer.step()
-            with torch.no_grad():
-                model.classifier.weight[~allowed_rows].copy_(classifier_anchor[~allowed_rows])
-            iteration += 1
-            audit = iteration == 1 or iteration % args.log_every == 0 or iteration == total_iters
-            diagnostics = (
-                bank.hard_project_parameters(compute_diagnostics=audit)
-                if stage > 0 else {}
+
+            # 原来的任务损失
+            task_loss, reconstruction, classification, output = (
+                compute_loss(
+                    model,
+                    image,
+                    labels,
+                    seen,
+                    iteration,
+                    args,
+                )
             )
+
+            # 增量阶段加入可微分子空间软正则
+            if stage > 0:
+                regularization_loss = (
+                    bank.soft_regularization_loss(
+                        lambda_cfns=args.lambda_cfns,
+                        lambda_dsns=args.lambda_dsns,
+                    )
+                )
+            else:
+                # 第一阶段没有历史子空间约束
+                regularization_loss = (
+                    task_loss.new_zeros(())
+                )
+
+            # 最终参与反向传播的总损失
+            total_loss = (
+                task_loss + regularization_loss
+            )
+
+            total_loss.backward()
+
+            nn.utils.clip_grad_norm_(
+                parameters,
+                max_norm=0.1,
+            )
+
+            optimizer.step()
+
+            # 保持不属于当前阶段的分类器行不变
+            with torch.no_grad():
+                model.classifier.weight[~allowed_rows] = classifier_anchor[~allowed_rows]
+
+            iteration += 1
+
+            audit = (
+                iteration == 1
+                or iteration % args.log_every == 0
+                or iteration == total_iters
+            )
+
+            diagnostics = {}
+
+            cfns_reg = 0.0
+            dsns_reg = 0.0
+
+            # 只做诊断，不修改模型参数
+            if stage > 0 and audit:
+                with torch.no_grad():
+                    _, summary = (
+                        bank.soft_regularization_loss(
+                            lambda_cfns=args.lambda_cfns,
+                            lambda_dsns=args.lambda_dsns,
+                            compute_diagnostics=True,
+                        )
+                    )
+
+                diagnostics = summary["layers"]
+
+                cfns_reg = summary["cfns_loss"]
+                dsns_reg = summary["dsns_loss"]
+
             scheduler.step()
 
             if audit:
-                left = max((item["cfns_left_residual"] for item in diagnostics.values()), default=0.0)
-                right = max((item["cfns_right_residual"] for item in diagnostics.values()), default=0.0)
-                dsns = max((item["dsns_block_residual"] for item in diagnostics.values()), default=0.0)
-                maxima["cfns_left"] = max(maxima["cfns_left"], left)
-                maxima["cfns_right"] = max(maxima["cfns_right"], right)
-                maxima["dsns_block"] = max(maxima["dsns_block"], dsns)
-                ratio = float(output["jitter_rms"] / output["feature_rms"].clamp_min(1e-12))
-                logger.info(
-                    "stage=%d epoch=%d iter=%d/%d total=%.5f recon=%.5f cls=%.5f "
-                    "jitter_ratio=%.4f cfns_l=%.2e cfns_r=%.2e dsns=%.2e",
-                    stage, epoch, iteration, total_iters, loss, reconstruction,
-                    classification, ratio, left, right, dsns,
+                left = max(
+                    (
+                        item["cfns_left_ratio"]
+                        for item in diagnostics.values()
+                    ),
+                    default=0.0,
                 )
+
+                right = max(
+                    (
+                        item["cfns_right_ratio"]
+                        for item in diagnostics.values()
+                    ),
+                    default=0.0,
+                )
+
+                dsns = max(
+                    (
+                        item["dsns_ratio"]
+                        for item in diagnostics.values()
+                    ),
+                    default=0.0,
+                )
+
+                maxima["cfns_left"] = max(
+                    maxima["cfns_left"],
+                    left,
+                )
+                maxima["cfns_right"] = max(
+                    maxima["cfns_right"],
+                    right,
+                )
+                maxima["dsns_block"] = max(
+                    maxima["dsns_block"],
+                    dsns,
+                )
+
+                ratio = float(
+                    output["jitter_rms"]
+                    / output["feature_rms"].clamp_min(1e-12)
+                )
+
+                logger.info(
+                    "stage=%d epoch=%d iter=%d/%d "
+                    "total=%.5f task=%.5f reg=%.5e "
+                    "cfns_loss=%.5e dsns_loss=%.5e "
+                    "recon=%.5f cls=%.5f "
+                    "jitter_ratio=%.4f "
+                    "cfns_l=%.2e cfns_r=%.2e dsns=%.2e",
+                    stage,
+                    epoch,
+                    iteration,
+                    total_iters,
+                    float(total_loss.detach()),
+                    float(task_loss.detach()),
+                    float(regularization_loss.detach()),
+                    cfns_reg,
+                    dsns_reg,
+                    float(reconstruction.detach()),
+                    float(classification.detach()),
+                    ratio,
+                    left,
+                    right,
+                    dsns,
+                )
+
             if iteration >= total_iters:
                 break
+
         epoch += 1
+
     return maxima
 
 
@@ -511,6 +697,7 @@ if __name__ == "__main__":
         "--setting", choices=tuple(SETTING_TASKS), default="6-1x4",
         help="continual class split; 6-1x4 is the verified configuration",
     )
+    #parser.add_argument("--data-path", default="/root/autodl-tmp/EyeCandies-processed")
     parser.add_argument("--data-path", default="/root/autodl-tmp/MVTec3D-dinomaly2-processed")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--backbone", default="dinov2reg_vit_base_14")
@@ -543,5 +730,7 @@ if __name__ == "__main__":
     parser.add_argument("--collect-batches", type=int, default=16)
     parser.add_argument("--stop-after-stage", type=int, default=-1)
     parser.add_argument("--resume", default="")
+    parser.add_argument( "--lambda-cfns",type=float,default=1.0,help="weight of the CFNS soft regularization",)
+    parser.add_argument("--lambda-dsns",type=float,default=1.0,help="weight of the DSNS soft regularization",)
     main(parser.parse_args())
 

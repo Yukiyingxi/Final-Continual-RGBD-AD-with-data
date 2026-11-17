@@ -1,12 +1,10 @@
 import torch
-import timm
 from torch.hub import HASH_REGEX, download_url_to_file, urlparse
 from dinov1 import vision_transformer
 from dinov2.models import vision_transformer as vision_transformer_dinov2
 
 from tips import vision_transformer as vision_transformer_tips
 
-from beit.vision_transformer import beitv2_base_patch16_448, beitv2_base_patch16_224
 import numpy as np
 from scipy import interpolate
 import logging
@@ -161,6 +159,8 @@ def load(name, WEIGHTS_DIR="./backbones/weights"):
         state_dict = torch.load(ckpt_pth, map_location='cpu')['state_dict']
 
     if "beitv2" in name:
+        from beit.vision_transformer import beitv2_base_patch16_224
+
         model = beitv2_base_patch16_224(pretrained=False)
         ckpt_pth = download_cached_file(
             f"https://github.com/addf400/files/releases/download/BEiT-v2/beitv2_{arch}_patch16_224_pt1k_ft21k.pth",
@@ -168,6 +168,8 @@ def load(name, WEIGHTS_DIR="./backbones/weights"):
         state_dict = torch.load(ckpt_pth, map_location='cpu')['model']
         beit_checkpoint_process(state_dict, model)
     elif "beit" in name:
+        from beit.vision_transformer import beitv2_base_patch16_224
+
         model = beitv2_base_patch16_224(pretrained=False)
         ckpt_pth = download_cached_file(
             f"https://github.com/addf400/files/releases/download/v1.0/beit_{arch}_patch16_224_pt22k_ft22k.pth",
@@ -193,7 +195,8 @@ def load(name, WEIGHTS_DIR="./backbones/weights"):
     #     except FileNotFoundError:
     #         state_dict = torch.load(f"{_WEIGHTS_DIR}/vit_{arch}_patchsize_{patchsize}_224.pth")
 
-    model.load_state_dict(state_dict, strict=False)
+    model.load_state_dict(state_dict, strict=name.startswith("dinov2"))
+
     return model
 
 

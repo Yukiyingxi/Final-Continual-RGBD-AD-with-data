@@ -47,6 +47,146 @@ class JointCFNSDSNS(_JointCFNSDSNS):
             bo = _residual_basis(uof, uod)
             self._device_bases[name] = (uif, uof, uid, uod, bi, bo)
 
+    def soft_regularization_loss(
+        self,
+        lambda_cfns: float = 1.0,
+        lambda_dsns: float = 1.0,
+        compute_diagnostics: bool = False,
+    ):
+        """
+        对阶段累计参数更新 delta = W - W_anchor 施加可微分软约束。
+
+        注意：
+        1. 该函数不能添加 @torch.no_grad()
+        2. 必须在 loss.backward() 之前调用
+        3. 软正则训练时不要再调用 hard_project_parameters()
+        """
+        if not self._anchors:
+            raise RuntimeError(
+                "set_stage_anchor() must be called before training"
+            )
+
+        total_cfns_left = None
+        total_cfns_right = None
+        total_dsns = None
+        total_numel = 0
+
+        diagnostics = {}
+
+        for name, module in self.modules.items():
+            # anchor没有梯度，module.weight保留梯度
+            delta = (module.weight - self._anchors[name]).float()
+
+            uif, uof, uid, uod, bi, bo = self._device_bases[name]
+
+            # 使用float32计算正则项，提高数值稳定性
+            uif = uif.float()
+            uof = uof.float()
+            bi = bi.float()
+            bo = bo.float()
+
+            # 1. CFNS输出/误差子空间禁用分量
+            if uof.numel():
+                cfns_left_component = uof @ (uof.T @ delta)
+            else:
+                cfns_left_component = delta * 0.0
+
+            residual = delta - cfns_left_component
+
+            # 2. CFNS输入子空间禁用分量
+            if uif.numel():
+                cfns_right_component = (residual @ uif) @ uif.T
+            else:
+                cfns_right_component = delta * 0.0
+
+            residual = residual - cfns_right_component
+
+            # 3. DSNS联合子空间禁用分量
+            if bo.numel() and bi.numel():
+                dsns_component = (
+                    bo @ (bo.T @ residual @ bi) @ bi.T
+                )
+            else:
+                dsns_component = delta * 0.0
+
+            cfns_left_energy = (
+                cfns_left_component.square().sum()
+            )
+            cfns_right_energy = (
+                cfns_right_component.square().sum()
+            )
+            dsns_energy = dsns_component.square().sum()
+
+            if total_cfns_left is None:
+                total_cfns_left = cfns_left_energy
+                total_cfns_right = cfns_right_energy
+                total_dsns = dsns_energy
+            else:
+                total_cfns_left = (
+                    total_cfns_left + cfns_left_energy
+                )
+                total_cfns_right = (
+                    total_cfns_right + cfns_right_energy
+                )
+                total_dsns = total_dsns + dsns_energy
+
+            total_numel += delta.numel()
+
+            if compute_diagnostics:
+                delta_norm = (
+                    delta.detach().norm().clamp_min(1e-12)
+                )
+
+                diagnostics[name] = {
+                    "delta_norm": float(delta_norm),
+                    "cfns_left_ratio": float(
+                        cfns_left_component.detach().norm()
+                        / delta_norm
+                    ),
+                    "cfns_right_ratio": float(
+                        cfns_right_component.detach().norm()
+                        / delta_norm
+                    ),
+                    "dsns_ratio": float(
+                        dsns_component.detach().norm()
+                        / delta_norm
+                    ),
+                    "cfns_input_rank": int(uif.shape[1]),
+                    "cfns_error_rank": int(uof.shape[1]),
+                    "joint_input_rank": int(bi.shape[1]),
+                    "joint_output_rank": int(bo.shape[1]),
+                }
+
+        if total_numel == 0:
+            raise RuntimeError(
+                "No projected modules were registered"
+            )
+
+        # 按受约束参数总数归一化
+        cfns_loss = (
+            total_cfns_left + total_cfns_right
+        ) / total_numel
+
+        dsns_loss = total_dsns / total_numel
+
+        regularization_loss = (
+            lambda_cfns * cfns_loss
+            + lambda_dsns * dsns_loss
+        )
+
+        if compute_diagnostics:
+            summary = {
+                "cfns_loss": float(cfns_loss.detach()),
+                "dsns_loss": float(dsns_loss.detach()),
+                "regularization_loss": float(
+                    regularization_loss.detach()
+                ),
+                "layers": diagnostics,
+            }
+            return regularization_loss, summary
+
+        return regularization_loss
+
     @torch.no_grad()
     def hard_project_parameters(self, compute_diagnostics: bool = False) -> dict:
         if not self._anchors:

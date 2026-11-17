@@ -1,17 +1,4 @@
-# Fixed RGB-D Dinomaly2 Continual Anomaly Detection
-
-This package contains the fixed-fusion RGB-D continual anomaly-detection
-method, its tested Python environment, and the processed MVTec3D and
-EyeCandies datasets.
-
-The server source directory retains the previously verified checkpoints. The
-distributed archive named
-`Final-Continual-RGBD-AD-with-data-no-checkpoints.zip` intentionally excludes
-the entire `method/checkpoints/` directory. It contains no trained checkpoint
-weights and is intended for training from scratch.
-
-No exploratory dynamic-fusion, alternative-head or IBFM implementation is
-included.
+# RGB-D Dinomaly2 Continual Anomaly Detection with Soft Regularization
 
 ## Method
 
@@ -21,21 +8,17 @@ included.
 - Fixed feature fusion: `0.5 RGB + 0.5 depth` at every fused encoder group.
 - One shared Dinomaly2 bottleneck/decoder and one fixed ten-output classifier.
 - Feature jitter and category-decoupling classification loss during training.
-- Replay-free joint CFNS+DSNS consolidation during incremental stages.
+- Replay-free CFNS and DSNS soft regularization during incremental stages. The
+  penalty measures parameter updates from the start of each stage.
 - Only compact aggregate null-space bases are stored; no old sample or
   per-example feature is retained.
 
 ## Data
 
-Both processed datasets are included:
-
-```text
-<package-root>/data/MVTec3D-processed/
-<package-root>/data/EyeCandies-processed/
-```
-
-The continual scripts use MVTec3D. EyeCandies is included for separate
-experiments but is not used by these MVTec3D continual settings.
+The continual scripts use processed MVTec3D. The default path is
+`data/MVTec3D-processed/` relative to the repository root. The dataset, Python
+environment and model checkpoints are stored outside Git. Set `DATA_DIR` to the
+absolute path of the processed dataset on your server.
 
 ## Category order and settings
 
@@ -46,8 +29,8 @@ bagel, cable_gland, carrot, cookie, dowel, foam,
 peach, potato, rope, tire
 ```
 
-All settings use the same model, optimizer, fusion ratio and losses. Only the
-class partition changes:
+All settings use the same model, optimizer and fusion ratio. The soft penalty
+applies after stage 0, so `10-0` runs without it.
 
 | Setting | Stage 0 | Incremental stage(s) |
 |---|---|---|
@@ -56,13 +39,10 @@ class partition changes:
 | `6-4` | first six categories | remaining four together |
 | `6-1x4` | first six categories | `peach`, `potato`, `rope`, `tire` one by one |
 
-`6-1x4` is the setting previously trained and verified. The other settings are
-runnable definitions; no unrun results are claimed.
+## Original hard-projection baseline
 
-## Previously verified `6-1x4` result
-
-The retained source checkpoint produced these stage-4 ten-category macro
-means. Checkpoint weights are deliberately not included in this ZIP.
+The original `6-1x4` checkpoint produced these stage-4 ten-category macro
+means.
 
 | I-AUROC | P-AUROC | AUPRO | Classification accuracy |
 |---:|---:|---:|---:|
@@ -70,7 +50,10 @@ means. Checkpoint weights are deliberately not included in this ZIP.
 
 ## Train from scratch
 
-After extracting the ZIP, run from the extracted package root:
+Run from the repository root. The launcher defaults to
+`method/env/bin/python`. Set `PYTHON` to the absolute path of the Python
+executable in your server environment. The DINOv2 weights are cached in
+`method/code/backbones/weights/`.
 
 ```bash
 bash method/run_settings.sh 10-0
@@ -79,10 +62,11 @@ bash method/run_settings.sh 6-4
 bash method/run_settings.sh 6-1x4
 ```
 
-Run all settings sequentially:
+To use your existing server environment and dataset, pass absolute paths. The
+same command also runs all settings sequentially.
 
 ```bash
-bash method/run_settings.sh all
+PYTHON=/path/to/env/bin/python DATA_DIR=/path/to/MVTec3D-processed bash method/run_settings.sh all
 ```
 
 Print all commands without creating output or training:
@@ -97,7 +81,7 @@ Compatibility entry point for `6-1x4`:
 bash method/run_6_1x4.sh
 ```
 
-Fresh outputs go to `method/runs/<setting>_seed1/`. The launcher refuses to
+Fresh outputs go to `method/runs/model2_soft_mvtec_<setting>_seed1/`. The launcher refuses to
 append to an existing run.
 
 ## Monitor
@@ -105,13 +89,14 @@ append to an existing run.
 Example for `6-4`:
 
 ```bash
-tail -f method/runs/6-4_seed1/train.log
-cat method/runs/6-4_seed1/metrics.csv
-ls -lh method/runs/6-4_seed1/stage_*_checkpoint.pth
+tail -f method/runs/model2_soft_mvtec_6-4_seed1/train.log
+cat method/runs/model2_soft_mvtec_6-4_seed1/metrics.csv
+ls -lh method/runs/model2_soft_mvtec_6-4_seed1/stage_*_checkpoint.pth
 nvidia-smi
 ```
 
-`train.log` records losses, jitter ratio and CFNS/DSNS residuals.
+`train.log` records losses, jitter ratio and the relative norms of the
+CFNS and DSNS components of the stage update.
 `metrics.csv` is appended after each completed stage with per-class and macro
 I-AUROC, P-AUROC, AUPRO and classification accuracy.
 
@@ -128,22 +113,13 @@ I-AUROC, P-AUROC, AUPRO and classification accuracy.
 | Feature jitter scale / probability | 20 / 1.0 |
 | CFNS energy / maximum rank | 0.995 / 128 |
 | DSNS energy / maximum rank | 0.97 / 32 |
+| CFNS / DSNS soft penalty coefficients | 3000 / 1000000 |
 | Seed | 1 |
 
-## ZIP contents
+## Smoke test without data
 
-```text
-Final-Continual-RGBD-AD-with-data/
-├── README.md
-├── method/
-│   ├── code/
-│   ├── env/
-│   ├── run_settings.sh
-│   ├── run_6_1x4.sh
-│   └── PACKAGE_AUDIT.txt
-└── data/
-    ├── MVTec3D-processed/
-    └── EyeCandies-processed/
-```
-
-`method/checkpoints/` is excluded from the ZIP by design.
+Run `python smoke_test_softreg.py` with the training dependencies installed.
+It checks the soft penalty and its gradients, the training CLI, CPU model
+construction with a placeholder encoder, and two synthetic incremental
+optimization steps. For the loss and gradient checks with only PyTorch,
+run `python smoke_test_softreg.py --core-only`.
