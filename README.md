@@ -1,4 +1,67 @@
-# Fixed RGB-D Dinomaly2 Continual Anomaly Detection
+# RGB-D Dinomaly2 with B4 pruning and soft regularization
+
+## B4 + SoftReg
+
+Use `PRUNE_MODE=b4_soft` on this branch. The existing `b4` mode still runs
+the hard-projection control. Both modes keep 1536 of 3072 hidden channels
+in each decoder MLP in blocks 2–7. Stage 0 uses the same Taylor scores and
+task loss in both modes. Starting at Stage 1 the soft mode minimizes
+
+```text
+L_task + 3000 * L_CFNS + 1000000 * L_DSNS
+```
+
+Both penalties use cumulative displacement from the current stage's initial
+weights and are normalized by the number of constrained weight elements
+after pruning. Soft mode never applies the hard projection. The encoder and
+classifier are excluded from the subspace penalty. After each update the
+trainer restores every classifier row outside the current task and checks
+the protected rows at log steps, including after resume.
+
+### Running on the Linux host
+
+Launch one command at a time from the project root on an idle GPU. For a
+quick import test, the original B4 smoke directory must still exist.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 SMOKE=1 PRUNE_MODE=b4_soft bash method/run_settings.sh 6-1x4
+```
+
+For a production run choose the required setting. The second command below
+is for recovering the same run after an interruption.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PRUNE_MODE=b4_soft bash method/run_settings.sh 6-1x4
+CUDA_VISIBLE_DEVICES=0 RESUME=1 PRUNE_MODE=b4_soft bash method/run_settings.sh 6-1x4
+```
+
+- The launcher reads `method/runs/b4_<setting>_seed<seed>/stage_0_checkpoint.pth`
+  and the matching `metrics.csv`. Smoke runs use the `smoke_` prefix on both
+  directories. Set `FROM_B4=0` for a full independent run if no matching source exists.
+- Each setting uses its own B4 Stage 0. The trainer checks the setting, seed,
+  training options, mask, model dimensions and basis dimensions. It saves a
+  separate checkpoint and only the Stage 0 metric rows under
+  `method/runs/b4_soft_<setting>_seed<seed>/`. This keeps the original files
+  and excludes hard-projection incremental scores from forgetting metrics.
+  For `10-0` the import completes the run. Other settings begin at Stage 1.
+- Look for `regularization=soft`, `hard_projection=off` and `next_stage=1`.
+  The logged `reg` is the weighted pre-update penalty. It starts at zero
+  because the parameters equal their anchors. Warmup can keep it zero for
+  the first two steps. `post_cfns` and `post_dsns` are unweighted post-update
+  values. For smoke runs check the Stage 1 checkpoint and metrics.
+- The equivalent Python flags are `--prune-mode b4 --regularization soft`,
+  `--lambda-cfns 3000 --lambda-dsns 1000000` and optionally
+  `--from-b4-stage0 PATH`. Normal resume requires the same regularizer and weights.
+  Use the merged launcher for all settings, including `6-1x4`.
+
+Run local checks without MVTec3D data using the project environment.
+
+```bash
+method/env/bin/python smoke_test_softreg.py
+(cd method/code && ../env/bin/python -m unittest test_taylor_channels test_training_state)
+```
+
+## Original package
 
 This package contains the fixed-fusion RGB-D continual anomaly-detection
 method, its tested Python environment, and the processed MVTec3D and

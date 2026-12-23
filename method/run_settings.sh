@@ -11,6 +11,7 @@ PRUNE_MODE="${PRUNE_MODE:-baseline}"
 SMOKE="${SMOKE:-0}"
 RESUME="${RESUME:-0}"
 FROM_SHARED="${FROM_SHARED:-0}"
+FROM_B4="${FROM_B4:-1}"
 SAVE_EVERY="${SAVE_EVERY:-1000}"
 SEED="${SEED:-1}"
 if [[ ! "$SEED" =~ ^[0-9]+$ || ! "$SAVE_EVERY" =~ ^[0-9]+$ || ! "$RESUME$FROM_SHARED" =~ ^[01]{2}$ ]]; then
@@ -18,9 +19,13 @@ if [[ ! "$SEED" =~ ^[0-9]+$ || ! "$SAVE_EVERY" =~ ^[0-9]+$ || ! "$RESUME$FROM_SH
   exit 2
 fi
 case "${PRUNE_MODE}" in
-  baseline|b1|b2|b3|b4|shared|pair|scratch2304) ;;
+  baseline|b1|b2|b3|b4|b4_soft|shared|pair|scratch2304) ;;
   *) echo "Invalid PRUNE_MODE: ${PRUNE_MODE}" >&2; exit 2 ;;
 esac
+if [[ "$PRUNE_MODE" == b4_soft && ( "$FROM_SHARED" == 1 || ! "$FROM_B4" =~ ^[01]$ ) ]]; then
+  echo "b4_soft expects FROM_SHARED=0 and FROM_B4=0 or 1" >&2
+  exit 2
+fi
 case "${SMOKE}" in
   0|1) ;;
   *) echo "SMOKE must be 0 or 1" >&2; exit 2 ;;
@@ -39,6 +44,8 @@ Settings:
 
 PRUNE_MODE=baseline (default), b1/b2/b3/b4 (Taylor 2688/2304/1920/1536), scratch2304
 PRUNE_MODE=pair trains a shared prefix once, then forks B3 and B4 sequentially.
+PRUNE_MODE=b4_soft imports this setting's B4 Stage 0 and trains with soft CFNS/DSNS.
+Set FROM_B4=0 to train b4_soft from scratch. Use RESUME=1 for interrupted runs.
 PRUNE_MODE=shared stops at pre_prune.pth. Set FROM_SHARED=1 for individual forks.
 RESUME=1 continues an interrupted run or pair. SEED=1 and SAVE_EVERY=1000 by default.
 SMOKE=1 runs 4 base and 2 incremental steps, stopping after stage 1.
@@ -78,6 +85,7 @@ run_one() {
   local setting="$1" mode="$2" source="$3"
   local output_dir
   output_dir="$(output_for "${setting}" "${mode}")"
+  if [[ "$mode" == b4_soft ]]; then mode=b4; fi
   local -a command=(
     "${PYTHON}" train_mvtec3d_jitter_class_continual.py
     --setting "${setting}" --prune-mode "${mode}"
@@ -94,6 +102,9 @@ run_one() {
     --dsns-energy 0.97 --dsns-rank 32 --dsns-rows 128
     --rows-per-call 32 --seed "${SEED}" --save-every "${SAVE_EVERY}"
   )
+  if [[ "$PRUNE_MODE" == b4_soft ]]; then
+    command+=(--regularization soft --lambda-cfns 3000 --lambda-dsns 1000000)
+  fi
   if [[ "${SMOKE}" == 1 ]]; then
     command+=(--base-iters 4 --incremental-iters 2 --prune-at 3 --score-iters 2
               --collect-batches 1 --stop-after-stage 1 --log-every 1)
@@ -107,12 +118,18 @@ run_one() {
     exec 9>"${output_dir}/.train.lock"
     flock -n 9 || { echo "Run already active: $output_dir" >&2; exit 5; }
   fi
-  if [[ "$RESUME" == 1 ]] && compgen -G "${output_dir}/*.pth" >/dev/null; then
+  if [[ "$RESUME" == 1 ]] && { [[ -f "$output_dir/args.json" ]] || compgen -G "${output_dir}/*.pth" >/dev/null; }; then
     command+=(--resume auto)
+  elif [[ "$PRUNE_MODE" == b4_soft && "$FROM_B4" == 1 ]]; then
+    local base_dir
+    base_dir="$(output_for "$setting" b4)"
+    if [[ "$DRY_RUN" != 1 && ( ! -f "$base_dir/stage_0_checkpoint.pth" || ! -f "$base_dir/metrics.csv" ) ]]; then
+      echo "Missing B4 Stage 0 checkpoint or metrics.csv in $base_dir. Use FROM_B4=0 to train from scratch." >&2
+      exit 6
+    fi
+    command+=(--from-b4-stage0 "$base_dir/stage_0_checkpoint.pth")
   elif [[ -n "$source" ]]; then
     command+=(--from-shared "$source")
-  elif [[ "$RESUME" == 1 && -f "$output_dir/args.json" ]]; then
-    command+=(--resume auto)
   fi
   printf 'setting=%s output=%s\n' "${setting}" "${output_dir}"
   printf 'cd %q &&' "${CODE_DIR}"

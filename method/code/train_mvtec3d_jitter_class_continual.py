@@ -4,7 +4,8 @@ Stage 0 is trained from random bottleneck/decoder/classifier initialisation on
 the base split. Incremental stages use the same shared model and a
 single fixed ten-way classifier. Old examples or per-example features are
 never stored. Compact aggregate CFNS/DSNS bases constrain only cumulative
-updates of the shared anomaly branch; old classifier rows are restored after
+updates of the shared anomaly branch by hard projection or a soft penalty.
+Old classifier rows are restored after
 each optimiser step while the new row and shared representation learn the
 current object.
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import random
 from pathlib import Path
 
@@ -229,6 +231,7 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
     )
     optimizer, scheduler = build_optimizer(parameters, args, total_iters)
     prune = stage == 0 and (args.prune_mode in KEEP or args.prune_mode == "shared")
+    soft = stage > 0 and args.regularization == "soft"
     classifier_anchor = model.classifier.weight.detach().clone()
     protected = torch.ones(len(CATEGORIES), dtype=torch.bool, device=args.device)
     protected[[CLASS_TO_INDEX[name] for name in current]] = False
@@ -294,10 +297,13 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
                             iteration + 1, args.prune_at)
             image = image.to(args.device, non_blocking=True)
             labels = labels.to(args.device, non_blocking=True)
-            loss, reconstruction, classification, output = compute_loss(
+            task, reconstruction, classification, output = compute_loss(
                 model, image, labels, seen, iteration, args
             )
             optimizer.zero_grad(set_to_none=True)
+            # Stage 0 (including Taylor scoring) is identical for both branches.
+            reg = bank.soft_regularization_loss(args.lambda_cfns, args.lambda_dsns) if soft else None
+            loss = task + reg if soft else task
             loss.backward()
             nn.utils.clip_grad_norm_(parameters, max_norm=0.1)
             optimizer.step()
@@ -307,15 +313,30 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
             batches.consumed += 1
             iteration += 1
             audit = iteration == 1 or iteration % args.log_every == 0 or iteration == total_iters
-            diagnostics = (
-                bank.hard_project_parameters(compute_diagnostics=audit)
-                if stage > 0 else {}
-            )
+            if stage > 0 and not soft:
+                diagnostics = bank.hard_project_parameters(compute_diagnostics=audit)
             scheduler.step()
             if audit:
-                left = max((item["cfns_left_residual"] for item in diagnostics.values()), default=0.0)
-                right = max((item["cfns_right_residual"] for item in diagnostics.values()), default=0.0)
-                dsns = max((item["dsns_block_residual"] for item in diagnostics.values()), default=0.0)
+                left = right = dsns = 0.0
+                if soft:
+                    # Same post-update diagnostics as exp-A_reg, without modifying weights.
+                    with torch.no_grad():
+                        _, summary = bank.soft_regularization_loss(
+                            args.lambda_cfns, args.lambda_dsns, compute_diagnostics=True
+                        )
+                    layers = summary["layers"].values()
+                    left = max(item["cfns_left_ratio"] for item in layers)
+                    right = max(item["cfns_right_ratio"] for item in layers)
+                    dsns = max(item["dsns_ratio"] for item in layers)
+                    logger.info(
+                        "soft stage=%d step=%d task=%.6f reg=%.6e post_cfns=%.6e post_dsns=%.6e",
+                        stage, iteration, task.detach(), reg.detach(),
+                        summary["cfns_loss"], summary["dsns_loss"],
+                    )
+                elif stage > 0:
+                    left = max((item["cfns_left_residual"] for item in diagnostics.values()), default=0.0)
+                    right = max((item["cfns_right_residual"] for item in diagnostics.values()), default=0.0)
+                    dsns = max((item["dsns_block_residual"] for item in diagnostics.values()), default=0.0)
                 maxima["cfns_left"] = max(maxima["cfns_left"], left)
                 maxima["cfns_right"] = max(maxima["cfns_right"], right)
                 maxima["dsns_block"] = max(maxima["dsns_block"], dsns)
@@ -328,7 +349,7 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
                 )
                 if not torch.equal(model.classifier.weight[protected], classifier_anchor[protected]):
                     raise AssertionError("Protected classifier rows changed")
-            del output, loss, reconstruction, classification
+            del output, loss, task, reg, reconstruction, classification
 
             if prune and iteration == args.prune_at - args.score_iters:
                 snapshot("pre_score")
@@ -484,6 +505,10 @@ def main(args):
     args.device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     tasks = tasks_for(args.setting)
     output_dir = Path(args.output_dir)
+    if args.regularization == "soft":
+        weights = (args.lambda_cfns, args.lambda_dsns)
+        if not all(math.isfinite(w) and w >= 0 for w in weights) or not any(weights):
+            raise ValueError("Soft weights must be finite, nonnegative and not both zero")
     state = load_run(args, tasks)
     if args.prune_mode in KEEP or args.prune_mode == "shared":
         if not 0 < args.score_iters <= args.prune_at < args.base_iters:
@@ -491,6 +516,9 @@ def main(args):
     if args.save_every < 0 or args.log_every <= 0:
         raise ValueError("Invalid checkpoint or log interval")
     logger = logger_for(output_dir)
+    if args.regularization == "soft":
+        logger.info("incremental regularization=soft lambda_cfns=%g lambda_dsns=%g hard_projection=off",
+                    args.lambda_cfns, args.lambda_dsns)
     if args.resume and state is None:
         logger.warning("Interrupted before the first checkpoint. Restarting at step zero.")
     pruning = state["pruning"] if state else None
@@ -499,8 +527,8 @@ def main(args):
         start_stage = state["stage"] + int(state.get("kind", "stage") == "stage")
         if args.from_shared:
             logger.info("forked from shared prefix at step %d", state["iteration"])
-        logger.info("loaded=%s next_stage=%d", args.from_shared or args.resume, start_stage)
-        if (start_stage >= len(tasks) or 0 <= args.stop_after_stage < start_stage or
+        logger.info("loaded=%s next_stage=%d", args.from_b4_stage0 or args.from_shared or args.resume, start_stage)
+        if not args.from_b4_stage0 and (start_stage >= len(tasks) or 0 <= args.stop_after_stage < start_stage or
                 (args.prune_mode == "shared" and state.get("kind") == "pre_prune")):
             logger.info("Requested training already complete")
             return
@@ -531,6 +559,14 @@ def main(args):
                 restore_rng(state["rng"], args.device)
             else:
                 logger.warning("Legacy stage checkpoint lacks RNG state")
+            if args.from_b4_stage0:
+                # Retain only Stage 0 rows for forgetting metrics and create an
+                # independent resume point before the first incremental update.
+                write_metrics(output_dir / "metrics.csv", 0, state["base_metrics"])
+                path = save_checkpoint(model, bank, 0, seen, output_dir, state["diagnostics"], args, tasks)
+                logger.info("imported B4 stage=0 saved=%s", path)
+                if len(tasks) == 1 or args.stop_after_stage == 0:
+                    return
             state = None
 
     all_test = None if args.prune_mode == "shared" else make_sets(args, CATEGORIES, "test")
@@ -621,6 +657,9 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--cfns-energy", type=float, default=0.995)
+    parser.add_argument("--regularization", choices=("hard", "soft"), default="hard")
+    parser.add_argument("--lambda-cfns", type=float, default=3000.0)
+    parser.add_argument("--lambda-dsns", type=float, default=1e6)
     parser.add_argument("--cfns-rank", type=int, default=128)
     parser.add_argument("--cfns-rows", type=int, default=512)
     parser.add_argument("--dsns-energy", type=float, default=0.97)
@@ -634,6 +673,7 @@ def build_parser():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--resume", default="", help="auto or path to a checkpoint of this run")
     source.add_argument("--from-shared", default="", help="fork a dense pre_prune.pth")
+    source.add_argument("--from-b4-stage0", default="", help="start soft regularization from a completed B4 Stage 0")
     return parser
 
 

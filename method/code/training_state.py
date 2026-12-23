@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from torch.utils.data import BatchSampler, RandomSampler
 
+from taylor_channels import BLOCKS, KEEP, channel_mask
+
 
 class ReplayableBatches(BatchSampler):
     """Restart at the consumed batch, not the potentially prefetched batch.
@@ -96,9 +98,54 @@ def write_metrics(path, stage, rows):
 
 
 def training_config(args):
-    ignored = {"output_dir", "resume", "from_shared", "device", "log_every",
+    ignored = {"output_dir", "resume", "from_shared", "from_b4_stage0", "device", "log_every",
                "save_every", "stop_after_stage", "prune_mode", "setting"}
+    # Preserve the original G-branch config for old hard-projection checkpoints.
+    if args.regularization == "hard":
+        ignored.update(("regularization", "lambda_cfns", "lambda_dsns"))
     return {k: v for k, v in vars(args).items() if k not in ignored}
+
+
+def check_config(args, saved, *, shared=False):
+    current = training_config(args)
+    # These options affect only incremental stages. Never change them on resume.
+    if shared:
+        saved = dict(saved)
+        for key in ("regularization", "lambda_cfns", "lambda_dsns"):
+            saved.pop(key, None)
+            current.pop(key, None)
+    changed = sorted(k for k in current.keys() | saved.keys() if current.get(k) != saved.get(k))
+    if changed:
+        raise ValueError(f"Training options differ from checkpoint: {changed}")
+
+
+def load_b4_stage0(args, tasks):
+    path = Path(args.from_b4_stage0)
+    if args.regularization != "soft" or args.prune_mode not in (None, "b4"):
+        raise ValueError("B4 Stage 0 import requires B4 with soft regularization")
+    if path.parent.resolve() == Path(args.output_dir).resolve():
+        raise ValueError("Use a separate output directory for B4 + soft regularization")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    pruning = state.get("pruning", {})
+    if (state.get("kind") != "stage" or state.get("stage") != 0 or
+            state.get("setting") != args.setting or state.get("tasks") != tasks or
+            state.get("seen") != tasks[0] or pruning.get("mode") != "b4" or
+            pruning.get("width") != KEEP["b4"] or pruning.get("prune_at") != args.prune_at or
+            pruning.get("score_iters") != args.score_iters or not state.get("rng") or
+            "generator" not in (state.get("joint_cfns_dsns") or {})):
+        raise ValueError("Expected a completed B4 Stage 0 with matching setting, RNG and bases")
+    check_config(args, state["config"], shared=True)
+    for i in BLOCKS:
+        score = pruning["scores"][i]
+        if score.shape != (3072,) or not torch.equal(pruning["masks"][i], channel_mask(score, KEEP["b4"])):
+            raise ValueError(f"Invalid B4 mask in decoder block {i + 1}")
+    with path.with_name("metrics.csv").open(newline="", encoding="utf-8-sig") as handle:
+        rows = [r for r in csv.DictReader(handle) if r["stage"] == "0"]
+    if sorted(r["class"] for r in rows) != sorted(tasks[0] + ["Mean"]):
+        raise ValueError("Expected one Stage 0 metric row per base class and one Mean row")
+    state["base_metrics"] = rows
+    args.prune_mode = "b4"
+    return state
 
 
 def latest_checkpoint(folder):
@@ -111,13 +158,24 @@ def load_run(args, tasks):
     folder = Path(args.output_dir)
     latest = latest_checkpoint(folder)
     previous = folder / "args.json"
+    if args.from_b4_stage0:
+        if latest or previous.exists() or (folder / "metrics.csv").exists():
+            raise FileExistsError(f"Use RESUME=1 or a fresh soft output directory: {folder}")
+        return load_b4_stage0(args, tasks)
     if latest is None and previous.exists() and (args.resume == "auto" or args.from_shared):
         # The process may have died before the first periodic checkpoint.
         saved = json.loads(previous.read_text(encoding="utf-8"))
         args.prune_mode = args.prune_mode or saved["prune_mode"]
         options = dict(training_config(args), setting=args.setting, prune_mode=args.prune_mode)
-        if any(saved.get(k) != v for k, v in options.items()) or (folder / "metrics.csv").exists():
+        if (any(saved.get(k) != v for k, v in options.items()) or
+                saved.get("regularization", "hard") != args.regularization):
             raise ValueError("Incomplete run has different settings or existing metrics")
+        if args.resume == "auto" and saved.get("from_b4_stage0"):
+            args.from_b4_stage0 = saved["from_b4_stage0"]
+            args.resume = ""
+            return load_b4_stage0(args, tasks)
+        if (folder / "metrics.csv").exists():
+            raise ValueError("Existing metrics without a checkpoint")
         if args.resume == "auto":
             if saved.get("from_shared"):
                 args.from_shared = saved["from_shared"]
@@ -144,10 +202,9 @@ def load_run(args, tasks):
 
     state = torch.load(path, map_location="cpu", weights_only=True)
     if "config" in state:
-        config = training_config(args)
-        changed = [k for k, v in config.items() if state["config"].get(k) != v]
-        if changed:
-            raise ValueError(f"Training options differ from checkpoint: {changed}")
+        check_config(args, state["config"], shared=bool(args.from_shared))
+    elif args.regularization == "soft":
+        raise ValueError("Cannot establish the regularization mode of a legacy checkpoint")
     pruning = state.setdefault("pruning", {"mode": "baseline", "width": 3072})
     if pruning["mode"] == "b3" and pruning["width"] == 2304:
         pruning["mode"] = "scratch2304"  # Legacy narrow-from-start control.

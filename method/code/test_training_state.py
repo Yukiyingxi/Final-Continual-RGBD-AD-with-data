@@ -1,5 +1,6 @@
 """Small CPU integration tests with the real trainer, projector and optimizer."""
 
+import csv
 import logging
 import tempfile
 import unittest
@@ -97,6 +98,83 @@ class ResumeTest(unittest.TestCase):
 
     def read(self, path):
         return torch.load(path, map_location="cpu", weights_only=True)
+
+    def b4_source(self, setting="6-4"):
+        self.launch("original", "b4", "--setting", setting, "--stop-after-stage", "0")
+        source = self.root / "original" / "stage_0_checkpoint.pth"
+        classes = train.tasks_for(setting)[0] + ["Mean"]
+        metrics = source.with_name("metrics.csv")
+        write_metrics(metrics, 0, [{"stage": 0, "class": name} for name in classes])
+        write_metrics(metrics, 1, [{"stage": 1, "class": "old-hard-run"}])
+        return source
+
+    def test_b4_soft_import_and_recovery(self):
+        source = self.b4_source()
+        originals = {p: p.read_bytes() for p in source.parent.iterdir()}
+        base = self.read(source)
+        options = ("--regularization", "soft")
+        # The G branch has no regularization keys. Import only its dense-to-B4 result.
+        self.assertNotIn("regularization", base["config"])
+        with patch.object(train.JointCFNSDSNS, "hard_project_parameters",
+                          side_effect=AssertionError("soft branch used hard projection")):
+            reference = self.read(self.launch("soft", "b4", *options))
+            with self.assertRaises(Interrupted):
+                self.launch("fork", "b4", *options, "--from-b4-stage0", str(source), interrupt=(1, 3))
+            with self.assertRaises(ValueError):
+                self.launch("fork", "b4", "--resume", "auto")
+            with self.assertRaises(ValueError):
+                self.launch("fork", "b4", *options, "--resume", "auto", "--lambda-dsns", "1")
+            actual = self.read(self.launch("fork", "b4", *options, "--resume", "auto"))
+        self.assertEqual(actual["config"]["regularization"], "soft")
+        self.assertEqual(actual["pruning"]["width"], 1536)
+        self.assertGreater(actual["diagnostics"]["cfns_right"], 0.0)
+        for key in ("model", "joint_cfns_dsns"):
+            torch.testing.assert_close(actual[key], reference[key], rtol=0, atol=0)
+        torch.testing.assert_close(actual["model"]["classifier.weight"][:6],
+                                   base["model"]["classifier.weight"][:6], rtol=0, atol=0)
+        with (self.root / "fork/metrics.csv").open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([r["class"] for r in rows], train.CATEGORIES[:6] + ["Mean"])
+        self.assertTrue(all(r["stage"] == "0" for r in rows))
+        self.assertEqual(originals, {p: p.read_bytes() for p in source.parent.iterdir()})
+
+    def test_b4_soft_rejects_incompatible_inputs(self):
+        source = self.b4_source()
+        options = ("--regularization", "soft", "--from-b4-stage0", str(source))
+        with self.assertRaises(ValueError):
+            self.launch("wrong_setting", "b4", *options, "--setting", "6-1x4")
+        with self.assertRaises(ValueError):
+            self.launch("wrong_seed", "b4", *options, "--seed", "2")
+        with self.assertRaises(FileExistsError):
+            self.launch("original", "b4", *options)
+        state = self.read(source)
+        state["joint_cfns_dsns"]["cfns_input"]["decoder.1.mlp.fc2"]["basis"] = torch.zeros(3072, 1)
+        save_state(state, source)
+        with self.assertRaisesRegex(ValueError, "basis width mismatch"):
+            self.launch("wrong_basis", "b4", *options)
+
+    def test_soft_four_incremental_stages(self):
+        source = self.b4_source("6-1x4")
+        options = ("--setting", "6-1x4", "--regularization", "soft")
+        with self.assertRaises(Interrupted):
+            self.launch("long", "b4", *options, "--from-b4-stage0", str(source), interrupt=(2, 3))
+        self.launch("long", "b4", *options, "--resume", "auto")
+        previous = self.read(source)["model"]["classifier.weight"]
+        for stage in range(1, 5):
+            state = self.read(self.root / "long" / f"stage_{stage}_checkpoint.pth")
+            current = state["model"]["classifier.weight"]
+            changed = (current != previous).any(dim=1).nonzero().flatten().tolist()
+            self.assertEqual(changed, [5 + stage])
+            self.assertEqual(state["seen"], train.CATEGORIES[:6 + stage])
+            previous = current
+
+    def test_soft_joint_setting_import_only(self):
+        source = self.b4_source("10-0")
+        with patch.object(train, "train_stage", side_effect=AssertionError("10-0 has no increments")):
+            self.launch("joint", "b4", "--setting", "10-0", "--regularization", "soft",
+                        "--from-b4-stage0", str(source))
+        copied = self.read(self.root / "joint/stage_0_checkpoint.pth")
+        torch.testing.assert_close(copied["model"], self.read(source)["model"], rtol=0, atol=0)
 
     def test_shared_fork_and_resume(self):
         reference = self.read(self.launch("reference", "b3"))
