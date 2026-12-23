@@ -34,8 +34,12 @@ def _residual_basis(protected: torch.Tensor, candidate: torch.Tensor) -> torch.T
 
 class JointCFNSDSNS(_JointCFNSDSNS):
     @torch.no_grad()
-    def set_stage_anchor(self) -> None:
-        self._anchors = {name: module.weight.detach().clone() for name, module in self.modules.items()}
+    def set_stage_anchor(self, anchors=None) -> None:
+        # A resumed projection must still constrain displacement from stage start.
+        self._anchors = {
+            name: module.weight.detach().clone() if anchors is None else anchors[name].to(module.weight)
+            for name, module in self.modules.items()
+        }
         self._device_bases = {}
         for name, module in self.modules.items():
             device, dtype = module.weight.device, module.weight.dtype
@@ -46,6 +50,17 @@ class JointCFNSDSNS(_JointCFNSDSNS):
             bi = _residual_basis(uif, uid)
             bo = _residual_basis(uof, uod)
             self._device_bases[name] = (uif, uof, uid, uod, bi, bo)
+
+    def stage_anchors(self):
+        return self._anchors
+
+    def state_dict(self):
+        return {**super().state_dict(), "generator": self._generator.get_state()}
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        if "generator" in state:
+            self._generator.set_state(state["generator"])
 
     @torch.no_grad()
     def hard_project_parameters(self, compute_diagnostics: bool = False) -> dict:

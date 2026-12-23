@@ -16,7 +16,6 @@ the same model and hyperparameters and are provided as reproducible settings.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import logging
 import random
@@ -35,6 +34,11 @@ from models import vit_encoder
 from models.uad_jitter_class import DinomalyRGBDJitterClass
 from models.vision_transformer import Block as VitBlock, LinearAttention2
 from optimizers import StableAdamW
+from taylor_channels import BLOCKS, KEEP, TaylorScores, compact_decoder
+from training_state import (
+    ReplayableBatches, atomic_file, load_run, restore_rng, rng_state,
+    save_state, training_config, write_metrics,
+)
 from utils import (
     WarmupCosineScheduler,
     cal_anomaly_maps,
@@ -92,7 +96,7 @@ def make_sets(args, categories, phase):
     return datasets
 
 
-def build_model(args, device):
+def build_model(args, device, pruning=None):
     encoder = vit_encoder.load(args.backbone)
     if "base" not in args.backbone:
         raise ValueError("The audited configuration requires DINOv2 ViT-B/14")
@@ -105,16 +109,20 @@ def build_model(args, device):
             nn.Linear(embed_dim * 4, embed_dim), nn.Dropout(args.dropout),
         ),
     ])
+    # Only the legacy control starts narrow. All Taylor modes start dense.
+    if pruning is None:
+        width = 2304 if args.prune_mode == "scratch2304" else 3072
+        pruning = {"mode": args.prune_mode, "width": width}
     decoder = nn.ModuleList([
         VitBlock(
             dim=embed_dim,
             num_heads=num_heads,
-            mlp_ratio=4.0,
+            mlp_ratio=pruning["width"] / embed_dim if i in BLOCKS else 4.0,
             qkv_bias=True,
             norm_layer=lambda dim: nn.LayerNorm(dim, eps=1e-8),
             attn=lambda *a, **kw: LinearAttention2(*a, eps=args.linear_attention_eps, **kw),
         )
-        for _ in range(8)
+        for i in range(8)
     ])
     model = DinomalyRGBDJitterClass(
         encoder=encoder,
@@ -134,6 +142,7 @@ def build_model(args, device):
     for parameter in encoder.parameters():
         parameter.requires_grad_(False)
     model.init_weights()
+    model.pruning = pruning
     return model.to(device)
 
 
@@ -208,32 +217,81 @@ def build_optimizer(parameters, args, total_iters):
     return optimizer, scheduler
 
 
-def train_stage(model, parameters, bank, datasets, current, seen, stage, total_iters, args, logger):
+def train_stage(model, parameters, bank, datasets, current, seen, stage, total_iters,
+                args, logger, resume=None):
     generator = torch.Generator().manual_seed(args.seed + stage * 997)
+    dataset = ConcatDataset(datasets)
+    batches = ReplayableBatches(dataset, args.batch_size, generator,
+                                resume["cursor"] if resume else None)
     loader = DataLoader(
-        ConcatDataset(datasets),
-        batch_size=args.batch_size,
-        shuffle=True,
-        generator=generator,
-        num_workers=args.workers,
-        pin_memory=True,
-        drop_last=True,
-        persistent_workers=args.workers > 0,
+        dataset, batch_sampler=batches, generator=generator,
+        num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0,
     )
     optimizer, scheduler = build_optimizer(parameters, args, total_iters)
+    prune = stage == 0 and (args.prune_mode in KEEP or args.prune_mode == "shared")
     classifier_anchor = model.classifier.weight.detach().clone()
-    allowed_rows = torch.zeros(len(CATEGORIES), dtype=torch.bool, device=args.device)
-    allowed_rows[[CLASS_TO_INDEX[name] for name in current]] = True
+    protected = torch.ones(len(CATEGORIES), dtype=torch.bool, device=args.device)
+    protected[[CLASS_TO_INDEX[name] for name in current]] = False
     if stage > 0:
         if bank is None:
             raise AssertionError("incremental stage requires a populated joint null-space bank")
-        bank.set_stage_anchor()
+        bank.set_stage_anchor(resume["anchors"] if resume else None)
 
     iteration = epoch = 0
     maxima = {"cfns_left": 0.0, "cfns_right": 0.0, "dsns_block": 0.0}
+    scorer = None
+    if resume:
+        iteration, epoch = resume["iteration"], resume["epoch"]
+        maxima = resume["maxima"]
+        optimizer.load_state_dict(resume["optimizer"])
+        scheduler.load_state_dict(resume["scheduler"])
+        classifier_anchor.copy_(resume["classifier_anchor"])
+        if prune and resume["taylor"]:
+            scorer = TaylorScores(model.decoder)
+            scorer.load_state_dict(resume["taylor"])
+        restore_rng(resume["rng"], args.device)
+        logger.info("restored stage=%d iteration=%d epoch=%d", stage, iteration, epoch)
+        # Drop CPU copies of parameters and optimizer moments before training.
+        resume.clear()
+
+    def snapshot(kind):
+        path = Path(args.output_dir) / f"{kind}.pth"
+        save_state({
+            "kind": kind, "setting": args.setting, "config": training_config(args),
+            "stage": stage, "iteration": iteration, "epoch": epoch, "seen": list(seen),
+            "model": model.state_dict(), "pruning": model.pruning,
+            "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+            "cursor": batches.state_dict(), "rng": rng_state(args.device),
+            "classifier_anchor": classifier_anchor, "maxima": maxima,
+            "joint_cfns_dsns": bank.state_dict() if bank else None,
+            "anchors": bank.stage_anchors() if bank else None,
+            "taylor": scorer.state_dict() if scorer else None,
+        }, path)
+        logger.info("checkpoint=%s stage=%d iteration=%d", path, stage, iteration)
+
+    def apply_pruning():
+        width = KEEP[args.prune_mode]
+        scores, masks = scorer.finish(width)
+        optimizer.zero_grad(set_to_none=True)
+        compact_decoder(model.decoder, masks, optimizer, parameters)
+        model.pruning.update(width=width, masks=masks, scores=scores,
+                             prune_at=iteration, score_iters=args.score_iters)
+        logger.info("Taylor pruning complete at %d, MLP widths=%s",
+                    iteration, [b.mlp.fc1.out_features for b in model.decoder])
+
+    if prune and iteration == args.prune_at:
+        if args.prune_mode == "shared":
+            return maxima
+        apply_pruning()
+        scorer = None
+
     while iteration < total_iters:
         model.train()
         for image, _, _, _, labels in loader:
+            if prune and iteration == args.prune_at - args.score_iters:
+                scorer = TaylorScores(model.decoder)
+                logger.info("Taylor scoring on joint loss, iterations %d..%d",
+                            iteration + 1, args.prune_at)
             image = image.to(args.device, non_blocking=True)
             labels = labels.to(args.device, non_blocking=True)
             loss, reconstruction, classification, output = compute_loss(
@@ -244,7 +302,9 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
             nn.utils.clip_grad_norm_(parameters, max_norm=0.1)
             optimizer.step()
             with torch.no_grad():
-                model.classifier.weight[~allowed_rows].copy_(classifier_anchor[~allowed_rows])
+                # Advanced indexing returns a copy. Assign into the parameter itself.
+                model.classifier.weight[protected] = classifier_anchor[protected]
+            batches.consumed += 1
             iteration += 1
             audit = iteration == 1 or iteration % args.log_every == 0 or iteration == total_iters
             diagnostics = (
@@ -252,7 +312,6 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
                 if stage > 0 else {}
             )
             scheduler.step()
-
             if audit:
                 left = max((item["cfns_left_residual"] for item in diagnostics.values()), default=0.0)
                 right = max((item["cfns_right_residual"] for item in diagnostics.values()), default=0.0)
@@ -267,6 +326,20 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
                     stage, epoch, iteration, total_iters, loss, reconstruction,
                     classification, ratio, left, right, dsns,
                 )
+                if not torch.equal(model.classifier.weight[protected], classifier_anchor[protected]):
+                    raise AssertionError("Protected classifier rows changed")
+            del output, loss, reconstruction, classification
+
+            if prune and iteration == args.prune_at - args.score_iters:
+                snapshot("pre_score")
+            elif prune and iteration == args.prune_at:
+                snapshot("pre_prune")
+                if args.prune_mode == "shared":
+                    return maxima
+                apply_pruning()
+                scorer = None
+            elif iteration == total_iters or (args.save_every and iteration % args.save_every == 0):
+                snapshot("latest")
             if iteration >= total_iters:
                 break
         epoch += 1
@@ -367,20 +440,18 @@ def evaluate(model, datasets, categories, seen, args, stage, output_dir, logger)
         "eval stage=%d Mean I=%.4f P=%.4f AUPRO=%.4f cls=%.4f",
         stage, mean["i_auroc"], mean["p_auroc"], mean["aupro"], mean["class_acc"],
     )
-    with (output_dir / "metrics.csv").open("a", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        if handle.tell() == 0:
-            writer.writeheader()
-        writer.writerows(rows)
+    write_metrics(output_dir / "metrics.csv", stage, rows)
     return rows
 
 
-def save_checkpoint(model, bank, stage, seen, output_dir, diagnostics, setting, tasks):
+def save_checkpoint(model, bank, stage, seen, output_dir, diagnostics, args, tasks):
     path = output_dir / f"stage_{stage}_checkpoint.pth"
-    torch.save({
+    save_state({
+        "kind": "stage", "config": training_config(args), "rng": rng_state(args.device),
         "model": model.state_dict(),
+        "pruning": model.pruning,
         "joint_cfns_dsns": bank.state_dict(),
-        "setting": setting,
+        "setting": args.setting,
         "tasks": tasks,
         "stage": stage,
         "seen": list(seen),
@@ -397,57 +468,72 @@ def save_checkpoint(model, bank, stage, seen, output_dir, diagnostics, setting, 
     return path
 
 
+def build_bank(model, args):
+    return JointCFNSDSNS(
+        model,
+        cfns_energy=args.cfns_energy, cfns_rank=args.cfns_rank,
+        cfns_rows=args.cfns_rows, dsns_energy=args.dsns_energy,
+        dsns_rank=args.dsns_rank, dsns_rows=args.dsns_rows,
+        rows_per_call=args.rows_per_call, seed=args.seed,
+        exclude_prefixes=("encoder.", "classifier."),
+    )
+
+
 def main(args):
     setup_seed(args.seed)
     args.device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     tasks = tasks_for(args.setting)
     output_dir = Path(args.output_dir)
+    state = load_run(args, tasks)
+    if args.prune_mode in KEEP or args.prune_mode == "shared":
+        if not 0 < args.score_iters <= args.prune_at < args.base_iters:
+            raise ValueError("Expected 0 < score-iters <= prune-at < base-iters")
+    if args.save_every < 0 or args.log_every <= 0:
+        raise ValueError("Invalid checkpoint or log interval")
     logger = logger_for(output_dir)
-    if (output_dir / "metrics.csv").exists() and not args.resume:
-        raise FileExistsError("refusing to append a fresh run to an existing metrics.csv")
-    with (output_dir / "args.json").open("w") as handle:
-        json.dump({
-            **vars(args), "device": str(args.device), "tasks": tasks,
-            "fusion": {"rgb": 0.5, "depth": 0.5},
-            "replay_samples": 0, "ibfm": False,
-        }, handle, indent=2)
+    if args.resume and state is None:
+        logger.warning("Interrupted before the first checkpoint. Restarting at step zero.")
+    pruning = state["pruning"] if state else None
+    start_stage = 0
+    if state:
+        start_stage = state["stage"] + int(state.get("kind", "stage") == "stage")
+        if args.from_shared:
+            logger.info("forked from shared prefix at step %d", state["iteration"])
+        logger.info("loaded=%s next_stage=%d", args.from_shared or args.resume, start_stage)
+        if (start_stage >= len(tasks) or 0 <= args.stop_after_stage < start_stage or
+                (args.prune_mode == "shared" and state.get("kind") == "pre_prune")):
+            logger.info("Requested training already complete")
+            return
+    if not (output_dir / "args.json").exists():
+        with atomic_file(output_dir / "args.json", mode="w") as handle:
+            json.dump({
+                **vars(args), "device": str(args.device), "tasks": tasks,
+                "fusion": {"rgb": 0.5, "depth": 0.5},
+                "replay_samples": 0, "ibfm": False,
+            }, handle, indent=2)
 
-    model = build_model(args, args.device)
+    model = build_model(args, args.device, pruning)
+    logger.info("prune_mode=%s initial MLP widths=%s", args.prune_mode,
+                [b.mlp.fc1.out_features for b in model.decoder])
     if count_classifier_heads(model) != 1:
         raise AssertionError("the protocol requires exactly one classifier head")
 
-    seen = []
-    start_stage = 0
+    seen = [name for task in tasks[:start_stage] for name in task]
     bank = None
-    if args.resume:
-        configure_continual_trainability(model)
-        state = torch.load(args.resume, map_location="cpu")
-        model.load_state_dict(state["model"], strict=True)
-        bank = JointCFNSDSNS(
-            model,
-            cfns_energy=args.cfns_energy, cfns_rank=args.cfns_rank,
-            cfns_rows=args.cfns_rows, dsns_energy=args.dsns_energy,
-            dsns_rank=args.dsns_rank, dsns_rows=args.dsns_rows,
-            rows_per_call=args.rows_per_call, seed=args.seed,
-            exclude_prefixes=("encoder.", "classifier."),
-        )
-        bank.load_state_dict(state["joint_cfns_dsns"])
-        seen = list(state["seen"])
-        start_stage = int(state["stage"]) + 1
-        expected_seen = [name for task in tasks[:start_stage] for name in task]
-        if seen != expected_seen:
-            raise ValueError(
-                f"checkpoint seen classes {seen} do not match "
-                f"setting={args.setting} prefix {expected_seen}"
-            )
-        saved_setting = state.get("setting")
-        if saved_setting is not None and saved_setting != args.setting:
-            raise ValueError(
-                f"checkpoint setting={saved_setting} cannot resume as {args.setting}"
-            )
-        logger.info("resumed=%s next_stage=%d seen=%s", args.resume, start_stage, seen)
+    if state:
+        model.load_state_dict(state.pop("model"), strict=True)
+        if state["joint_cfns_dsns"] is not None:
+            configure_continual_trainability(model)
+            bank = build_bank(model, args)
+            bank.load_state_dict(state.pop("joint_cfns_dsns"))
+        if state.get("kind", "stage") == "stage":
+            if "rng" in state:
+                restore_rng(state["rng"], args.device)
+            else:
+                logger.warning("Legacy stage checkpoint lacks RNG state")
+            state = None
 
-    all_test = make_sets(args, CATEGORIES, "test")
+    all_test = None if args.prune_mode == "shared" else make_sets(args, CATEGORIES, "test")
     for stage in range(start_stage, len(tasks)):
         current = tasks[stage]
         seen.extend(current)
@@ -465,22 +551,18 @@ def main(args):
         )
         projection_diagnostics = train_stage(
             model, parameters, bank, train_sets, current, seen,
-            stage, total_iters, args, logger,
+            stage, total_iters, args, logger, resume=state,
         )
+        state = None
+        if args.prune_mode == "shared":
+            return
 
         seen_test = [all_test[CATEGORIES.index(name)] for name in seen]
         rows = evaluate(model, seen_test, seen, seen, args, stage, output_dir, logger)
 
         configure_continual_trainability(model)
         if bank is None:
-            bank = JointCFNSDSNS(
-                model,
-                cfns_energy=args.cfns_energy, cfns_rank=args.cfns_rank,
-                cfns_rows=args.cfns_rows, dsns_energy=args.dsns_energy,
-                dsns_rank=args.dsns_rank, dsns_rows=args.dsns_rows,
-                rows_per_call=args.rows_per_call, seed=args.seed,
-                exclude_prefixes=("encoder.", "classifier."),
-            )
+            bank = build_bank(model, args)
         summary = collect_bank(model, bank, train_sets, seen, args, logger)
         ranks = [
             value["cfns_input_rank"] + value["cfns_error_rank"]
@@ -497,15 +579,16 @@ def main(args):
         }
         path = save_checkpoint(
             model, bank, stage, seen, output_dir, diagnostics,
-            args.setting, tasks,
+            args, tasks,
         )
+        (output_dir / "latest.pth").unlink(missing_ok=True)
         logger.info("saved=%s diagnostics=%s", path, diagnostics)
 
         if args.stop_after_stage >= 0 and stage >= args.stop_after_stage:
             break
 
 
-if __name__ == "__main__":
+def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--setting", choices=tuple(SETTING_TASKS), default="6-1x4",
@@ -523,6 +606,10 @@ if __name__ == "__main__":
     parser.add_argument("--collect-batch-size", type=int, default=4)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--base-iters", type=int, default=40000)
+    parser.add_argument("--prune-mode", choices=("baseline", *KEEP, "shared", "scratch2304"),
+                        help="shared stops immediately before Taylor compaction")
+    parser.add_argument("--prune-at", type=int, default=32000)
+    parser.add_argument("--score-iters", type=int, default=2000)
     parser.add_argument("--incremental-iters", type=int, default=5000)
     parser.add_argument("--learning-rate", type=float, default=2e-3)
     parser.add_argument("--dropout", type=float, default=0.4)
@@ -542,6 +629,14 @@ if __name__ == "__main__":
     parser.add_argument("--rows-per-call", type=int, default=32)
     parser.add_argument("--collect-batches", type=int, default=16)
     parser.add_argument("--stop-after-stage", type=int, default=-1)
-    parser.add_argument("--resume", default="")
-    main(parser.parse_args())
+    parser.add_argument("--save-every", type=int, default=1000,
+                        help="rolling checkpoint interval, 0 disables periodic saves")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", default="", help="auto or path to a checkpoint of this run")
+    source.add_argument("--from-shared", default="", help="fork a dense pre_prune.pth")
+    return parser
+
+
+if __name__ == "__main__":
+    main(build_parser().parse_args())
 

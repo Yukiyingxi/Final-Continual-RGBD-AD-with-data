@@ -100,6 +100,67 @@ bash method/run_6_1x4.sh
 Fresh outputs go to `method/runs/<setting>_seed1/`. The launcher refuses to
 append to an existing run.
 
+## Shared Taylor pruning and recovery
+
+The binary mask selects MLP hidden channels in decoder blocks 2–7. Blocks 1
+and 8 keep width 3072. Each selected block is physically compacted together
+with its optimizer moments. B1, B2, B3 and B4 keep 2688, 2304, 1920 and
+1536 channels respectively, removing 12.5%, 25%, 37.5% and 50%. The former
+2304-wide control trained from scratch is now called `scratch2304`.
+
+Run these commands from the package root on the Linux training host. Choose
+an idle physical GPU. The launcher uses the first visible device and a per-run
+`flock` lock. It cannot prevent other runs from using the same GPU.
+
+```bash
+# Short shared, B3 and B4 check with isolated smoke_ directories
+CUDA_VISIBLE_DEVICES=0 SMOKE=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+
+# Train the prefix once and run B3 and B4 sequentially on the same GPU
+CUDA_VISIBLE_DEVICES=0 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+
+# Repeat with RESUME=1 after an interruption. Keep SMOKE=1 for a smoke run.
+CUDA_VISIBLE_DEVICES=0 RESUME=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+```
+
+For separate GPUs, finish the first command below before starting either
+branch. Use this workflow as an alternative to `pair` for the same setting.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PRUNE_MODE=shared bash method/run_settings.sh 6-4
+CUDA_VISIBLE_DEVICES=0 FROM_SHARED=1 PRUNE_MODE=b3 bash method/run_settings.sh 6-4
+CUDA_VISIBLE_DEVICES=1 FROM_SHARED=1 PRUNE_MODE=b4 bash method/run_settings.sh 6-4
+```
+
+- The dense 40,000-step schedule is unchanged. The shared process stops after
+  update 32,000. It saves `pre_score.pth` at 30,000 and `pre_prune.pth` after
+  scoring steps 30,001–32,000, before any channels are removed. Both branches
+  rank the same scores and start their own optimization at step 32,001.
+- `6-4` and `6-1x4` share the same six base classes in the same order. Their
+  common prefix lives in `method/runs/shared_6-4_seed1/`. Other base splits
+  and seeds have separate prefixes. Keep dataset contents and ordering fixed.
+  Different seeds can be selected with `SEED`. Use `DRY_RUN=1` to inspect commands.
+- `PRUNE_MODE=b3` or `b4` alone trains independently from step zero.
+  `FROM_SHARED=1` also supports baseline, B1 and B2 in fresh output directories.
+  Existing B1 and B2 runs remain untouched. Do not mix old scratch B3 outputs
+  with Taylor B3. Verify classifier row restoration before comparing older runs.
+- `latest.pth` rolls every 1,000 updates and before evaluation. Set
+  `SAVE_EVERY` to change the interval. Successful stage saves replace the
+  need for that temporary checkpoint. Budget roughly 1 GB per dense training
+  snapshot plus space for atomic replacement and completed stage checkpoints.
+- `RESUME=1` resumes the newest local checkpoint by modification time, skips
+  completed stages and starts missing branches. Preserve timestamps if copying
+  checkpoints. Before the first save, a retry starts at the original fork or
+  at step zero. Interrupted evaluation and basis collection repeat safely.
+  The Python trainer accepts `--resume auto`, `--resume PATH` or
+  `--from-shared PATH`. Legacy stage checkpoints lack exact RNG recovery.
+- Report fork-only time separately from the shared prefix. Run
+  `method/env/bin/python method/code/report_b1_efficiency.py --gpu --train`
+  on an idle card for the five-model efficiency comparison.
+
+Run regression tests from `method/code` with
+`../env/bin/python -m unittest test_taylor_channels test_training_state`.
+
 ## Monitor
 
 Example for `6-4`:
@@ -112,7 +173,7 @@ nvidia-smi
 ```
 
 `train.log` records losses, jitter ratio and CFNS/DSNS residuals.
-`metrics.csv` is appended after each completed stage with per-class and macro
+`metrics.csv` is updated atomically after evaluation with per-class and macro
 I-AUROC, P-AUROC, AUPRO and classification accuracy.
 
 ## Fixed training configuration
