@@ -8,6 +8,8 @@ PYTHON="${METHOD_DIR}/env/bin/python"
 DATA_DIR="${PACKAGE_DIR}/data/MVTec3D-processed"
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_MODE="${PRUNE_MODE:-baseline}"
+BINARY_QK="${BINARY_QK:-1}"
+W1_TRAIN_KERNEL="${W1_TRAIN_KERNEL:-qat}"
 SMOKE="${SMOKE:-0}"
 RESUME="${RESUME:-0}"
 FROM_SHARED="${FROM_SHARED:-0}"
@@ -17,6 +19,19 @@ if [[ ! "$SEED" =~ ^[0-9]+$ || ! "$SAVE_EVERY" =~ ^[0-9]+$ || ! "$RESUME$FROM_SH
   echo "Invalid SEED, SAVE_EVERY, RESUME or FROM_SHARED" >&2
   exit 2
 fi
+if [[ "$BINARY_QK" != 0 && "$BINARY_QK" != 1 ]]; then
+  echo "BINARY_QK must be 0 or 1" >&2
+  exit 2
+fi
+if [[ "$BINARY_QK" == 1 && ( "$PRUNE_MODE" != baseline || "$FROM_SHARED" != 0 ) ]]; then
+  echo "Binary QK requires PRUNE_MODE=baseline and FROM_SHARED=0" >&2
+  exit 2
+fi
+case "${W1_TRAIN_KERNEL}" in
+  qat) ;;
+  sign|dot) [[ "$BINARY_QK" == 1 ]] || { echo "Packed training requires BINARY_QK=1" >&2; exit 2; } ;;
+  *) echo "Invalid W1_TRAIN_KERNEL: ${W1_TRAIN_KERNEL}" >&2; exit 2 ;;
+esac
 case "${PRUNE_MODE}" in
   baseline|b1|b2|b3|b4|shared|pair|scratch2304) ;;
   *) echo "Invalid PRUNE_MODE: ${PRUNE_MODE}" >&2; exit 2 ;;
@@ -37,6 +52,10 @@ Settings:
   6-1x4   Train the first six, then add peach, potato, rope and tire one by one.
   all     Run all four settings sequentially.
 
+BINARY_QK=1 (default) uses binary Q/K projection weights in decoder blocks 2-7.
+W1_TRAIN_KERNEL=qat (default), dot or sign. Packed runs use runs/w1train_<kernel>/.
+It requires PRUNE_MODE=baseline (default) and FROM_SHARED=0. All MLP widths stay 3072.
+BINARY_QK=0 selects the full-precision control or enables the legacy G modes below.
 PRUNE_MODE=baseline (default), b1/b2/b3/b4 (Taylor 2688/2304/1920/1536), scratch2304
 PRUNE_MODE=pair trains a shared prefix once, then forks B3 and B4 sequentially.
 PRUNE_MODE=shared stops at pre_prune.pth. Set FROM_SHARED=1 for individual forks.
@@ -69,8 +88,10 @@ fi
 
 output_for() {
   local prefix=""
+  if [[ "$BINARY_QK" == 1 ]]; then prefix="binary_qk_"; fi
   if [[ "$2" != baseline ]]; then prefix="${2}_"; fi
   if [[ "${SMOKE}" == 1 ]]; then prefix="smoke_${prefix}"; fi
+  if [[ "$W1_TRAIN_KERNEL" != qat ]]; then prefix="w1train_${W1_TRAIN_KERNEL}/${prefix}"; fi
   printf '%s/runs/%s%s_seed%s' "${METHOD_DIR}" "${prefix}" "$1" "${SEED}"
 }
 
@@ -94,6 +115,9 @@ run_one() {
     --dsns-energy 0.97 --dsns-rank 32 --dsns-rows 128
     --rows-per-call 32 --seed "${SEED}" --save-every "${SAVE_EVERY}"
   )
+  if [[ "$BINARY_QK" == 1 ]]; then
+    command+=(--binary-qk --w1-train-kernel "${W1_TRAIN_KERNEL}")
+  fi
   if [[ "${SMOKE}" == 1 ]]; then
     command+=(--base-iters 4 --incremental-iters 2 --prune-at 3 --score-iters 2
               --collect-batches 1 --stop-after-stage 1 --log-every 1)

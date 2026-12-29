@@ -108,12 +108,20 @@ def latest_checkpoint(folder):
 
 
 def load_run(args, tasks):
+    if args.w1_train_kernel != "qat" and not args.binary_qk:
+        raise ValueError("Packed training requires --binary-qk")
+    if args.binary_qk:
+        if args.prune_mode not in (None, "baseline") or args.from_shared:
+            raise ValueError("Binary QK requires --prune-mode baseline and no --from-shared")
+        args.prune_mode = "baseline"
     folder = Path(args.output_dir)
     latest = latest_checkpoint(folder)
     previous = folder / "args.json"
     if latest is None and previous.exists() and (args.resume == "auto" or args.from_shared):
         # The process may have died before the first periodic checkpoint.
         saved = json.loads(previous.read_text(encoding="utf-8"))
+        saved.setdefault("binary_qk", False)
+        saved.setdefault("w1_train_kernel", "qat")
         args.prune_mode = args.prune_mode or saved["prune_mode"]
         options = dict(training_config(args), setting=args.setting, prune_mode=args.prune_mode)
         if any(saved.get(k) != v for k, v in options.items()) or (folder / "metrics.csv").exists():
@@ -143,8 +151,16 @@ def load_run(args, tasks):
         return None
 
     state = torch.load(path, map_location="cpu", weights_only=True)
+    # A legacy checkpoint has the same QKV shapes, but uses floating-point weights.
+    saved_binary = state.get("config", {}).get("binary_qk", False)
+    if saved_binary != args.binary_qk:
+        raise ValueError("Binary QK mode differs from checkpoint")
+    if state.get("config", {}).get("w1_train_kernel", "qat") != args.w1_train_kernel:
+        raise ValueError("QK training kernel differs from checkpoint")
     if "config" in state:
         config = training_config(args)
+        state["config"].setdefault("binary_qk", False)
+        state["config"].setdefault("w1_train_kernel", "qat")
         changed = [k for k, v in config.items() if state["config"].get(k) != v]
         if changed:
             raise ValueError(f"Training options differ from checkpoint: {changed}")

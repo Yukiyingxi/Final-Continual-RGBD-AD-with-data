@@ -68,6 +68,41 @@ means. Checkpoint weights are deliberately not included in this ZIP.
 |---:|---:|---:|---:|
 | 78.56 | 98.17 | 94.00 | 36.35 |
 
+## I-binary-attention
+
+The launcher defaults to `PRUNE_MODE=baseline BINARY_QK=1`. All eight decoder
+MLPs stay at width 3072. Only blocks 2–7 use signed Q/K weights scaled by
+the mean absolute weight of each output row. V, biases, output projections,
+ELU+1, normalization and the first and last blocks keep their original math.
+The optimizer and the G branch's incremental hard projector operate on the
+floating-point master weights. The clipped straight-through gradient passes
+through for |W| ≤ 1. This simulates binary weights with floating-point GEMM.
+It does not pack bits or measure GPU acceleration.
+
+```mermaid
+flowchart LR
+    X["LayerNorm output"] --> QK["Q/K projections with scaled sign weights"]
+    X --> V["Full-precision V projection"]
+    QK --> F["ELU + 1"]
+    F --> A["Normalized linear attention"]
+    V --> A
+    A --> O["Full-precision output projection"]
+```
+
+```bash
+# Check dense MLPs and binary Q/K through stage 1 on the Linux training host
+SMOKE=1 PRUNE_MODE=baseline BINARY_QK=1 bash method/run_settings.sh 6-1x4
+# Independent 10-0 control and treatment
+PRUNE_MODE=baseline BINARY_QK=0 bash method/run_settings.sh 10-0
+PRUNE_MODE=baseline BINARY_QK=1 bash method/run_settings.sh 10-0
+```
+
+Direct Python calls require `--binary-qk` to enable this mode. Resume with
+the same settings and `RESUME=1`. The binary run rejects Taylor modes, shared
+prefixes and full-precision checkpoints. Check the logged widths and block
+indices. In incremental comparisons, verify that only current classifier rows
+change after optimizer steps, including after resume.
+
 ## Train from scratch
 
 After extracting the ZIP, run from the extracted package root:
@@ -97,8 +132,8 @@ Compatibility entry point for `6-1x4`:
 bash method/run_6_1x4.sh
 ```
 
-Fresh outputs go to `method/runs/<setting>_seed1/`. The launcher refuses to
-append to an existing run.
+Fresh binary runs use `method/runs/binary_qk_<setting>_seed1/`. The floating-point
+control uses `method/runs/<setting>_seed1/`. Smoke runs add the prefix `smoke_`.
 
 ## Shared Taylor pruning and recovery
 
@@ -114,22 +149,22 @@ an idle physical GPU. The launcher uses the first visible device and a per-run
 
 ```bash
 # Short shared, B3 and B4 check with isolated smoke_ directories
-CUDA_VISIBLE_DEVICES=0 SMOKE=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+CUDA_VISIBLE_DEVICES=0 BINARY_QK=0 SMOKE=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
 
 # Train the prefix once and run B3 and B4 sequentially on the same GPU
-CUDA_VISIBLE_DEVICES=0 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+CUDA_VISIBLE_DEVICES=0 BINARY_QK=0 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
 
 # Repeat with RESUME=1 after an interruption. Keep SMOKE=1 for a smoke run.
-CUDA_VISIBLE_DEVICES=0 RESUME=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
+CUDA_VISIBLE_DEVICES=0 BINARY_QK=0 RESUME=1 PRUNE_MODE=pair bash method/run_settings.sh 6-1x4
 ```
 
 For separate GPUs, finish the first command below before starting either
 branch. Use this workflow as an alternative to `pair` for the same setting.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 PRUNE_MODE=shared bash method/run_settings.sh 6-4
-CUDA_VISIBLE_DEVICES=0 FROM_SHARED=1 PRUNE_MODE=b3 bash method/run_settings.sh 6-4
-CUDA_VISIBLE_DEVICES=1 FROM_SHARED=1 PRUNE_MODE=b4 bash method/run_settings.sh 6-4
+CUDA_VISIBLE_DEVICES=0 BINARY_QK=0 PRUNE_MODE=shared bash method/run_settings.sh 6-4
+CUDA_VISIBLE_DEVICES=0 BINARY_QK=0 FROM_SHARED=1 PRUNE_MODE=b3 bash method/run_settings.sh 6-4
+CUDA_VISIBLE_DEVICES=1 BINARY_QK=0 FROM_SHARED=1 PRUNE_MODE=b4 bash method/run_settings.sh 6-4
 ```
 
 - The dense 40,000-step schedule is unchanged. The shared process stops after
@@ -140,7 +175,7 @@ CUDA_VISIBLE_DEVICES=1 FROM_SHARED=1 PRUNE_MODE=b4 bash method/run_settings.sh 6
   common prefix lives in `method/runs/shared_6-4_seed1/`. Other base splits
   and seeds have separate prefixes. Keep dataset contents and ordering fixed.
   Different seeds can be selected with `SEED`. Use `DRY_RUN=1` to inspect commands.
-- `PRUNE_MODE=b3` or `b4` alone trains independently from step zero.
+- With `BINARY_QK=0`, `PRUNE_MODE=b3` or `b4` alone trains independently from step zero.
   `FROM_SHARED=1` also supports baseline, B1 and B2 in fresh output directories.
   Existing B1 and B2 runs remain untouched. Do not mix old scratch B3 outputs
   with Taylor B3. Verify classifier row restoration before comparing older runs.
