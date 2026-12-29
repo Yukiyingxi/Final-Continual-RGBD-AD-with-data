@@ -1,5 +1,6 @@
 """Run with method/env/bin/python on the server, or --cpu for a synthetic check."""
 import argparse
+import csv
 import logging
 import math
 import os
@@ -41,7 +42,7 @@ def choose_device():
 
 
 def sampled_sets(make_sets, args, categories, phase):
-    # The first two stages see six base categories and peach.
+    # The first two stages see six base categories and one incremental class.
     result = []
     for ds in make_sets(args, categories[:7], phase):
         if phase == "train":
@@ -126,6 +127,14 @@ def run(args, cpu):
             rows = []
         else:
             rows = original_eval(model, datasets, categories, seen, options, stage, folder, logger)
+            if stage:
+                directory = folder / "visualizations" / f"stage_{stage}"
+                with (directory / "index.csv").open(encoding="utf8", newline="") as f:
+                    previews = list(csv.DictReader(f))
+                check(len(previews) == sum(map(len, datasets)) and all(
+                    (directory / item[key]).stat().st_size > 0 for item in previews
+                    for key in ("panel", "score_map")), "Missing stage visualizations")
+                print(f"stage={stage} panels={len(previews)} score_maps={len(previews)}")
             check(len(rows) == len(seen) + 1 and all(
                 math.isfinite(float(v)) for row in rows for k, v in row.items()
                 if k not in ("class", "stage")), "Invalid evaluation metrics")
@@ -182,15 +191,19 @@ def run(args, cpu):
     check(len(stages) == 2 and len(penalties) == args.incremental_iters
           and all(math.isfinite(p) for p in penalties) and max(penalties) > 0,
           f"Missing stages or positive soft gradient contribution: {penalties}")
-    print(f"PASS 6-1x4 QAT+B4+soft reg={max(penalties):.6g} classifier=ok "
+    print(f"PASS {args.dataset} 6-1x4 QAT+B4+soft reg={max(penalties):.6g} classifier=ok "
           f"inference={'CPU reference (synthetic)' if cpu else 'CUDA sign (real RGB-D)'}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true")
-    parser.add_argument("--data-path", default=str(CODE.parents[1] / "data/MVTec3D-processed"))
+    parser.add_argument("--dataset", choices=("mvtec3d", "eyecandies"), default="mvtec3d")
+    parser.add_argument("--data-path")
     opts = parser.parse_args()
+    if not opts.data_path:
+        name = "MVTec3D-processed" if opts.dataset == "mvtec3d" else "EyeCandies-processed"
+        opts.data_path = str(CODE.parents[1] / "data" / name)
     os.chdir(CODE)
     torch.set_num_threads(2)
     if not opts.cpu:
@@ -200,7 +213,7 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="rgbd_mainline_") as out:
         # First warmup step has lr=0. Step three backpropagates a nonzero penalty.
         cfg = train.build_parser().parse_args([
-            "--output-dir", out, "--data-path", opts.data_path, "--device", device,
+            "--output-dir", out, "--dataset", opts.dataset, "--data-path", opts.data_path, "--device", device,
             "--setting", "6-1x4", "--stop-after-stage", "1", "--prune-mode", "b4",
             "--binary-qk", "--w1-train-kernel", "qat", "--regularization", "soft",
             "--lambda-cfns", "3000", "--lambda-dsns", "1000000",

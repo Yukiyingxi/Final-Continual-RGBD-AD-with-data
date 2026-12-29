@@ -109,6 +109,8 @@ def training_config(args):
 def check_config(args, saved, *, shared=False):
     current = training_config(args)
     saved = dict(saved)
+    # Checkpoints predating dataset selection only supported MVTec3D.
+    saved.setdefault("dataset", "mvtec3d")
     saved.setdefault("binary_qk", False)
     saved.setdefault("w1_train_kernel", "qat")
     # These options affect only incremental stages. Never change them on resume.
@@ -176,6 +178,7 @@ def load_run(args, tasks):
     if latest is None and previous.exists() and (args.resume == "auto" or args.from_shared):
         # The process may have died before the first periodic checkpoint.
         saved = json.loads(previous.read_text(encoding="utf-8"))
+        saved.setdefault("dataset", "mvtec3d")
         saved.setdefault("binary_qk", False)
         saved.setdefault("w1_train_kernel", "qat")
         args.prune_mode = args.prune_mode or saved["prune_mode"]

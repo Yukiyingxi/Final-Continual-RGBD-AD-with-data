@@ -7,6 +7,16 @@
 - 从 Stage 1 起在任务损失中加入 3000 × CFNS 和 1000000 × DSNS，关闭硬投影。每步恢复并核对所有非当前类别的分类头行，续训时先核对阶段锚点。
 - 10-0 没有增量阶段，只验证剪枝和二值化。其他设置可检验增量软正则。
 
+### 两套数据集与四组训练
+
+从项目根目录运行 `python3 method/mainline_batch.py --launch 0 1 2 3`。四个数字依次对应 10-0、9-1、6-4、6-1x4 的物理 GPU 编号，请按空闲情况替换。启动器复查显存、使用率和计算进程，并新建 `main_10_0`、`main_9_1`、`main_6_4`、`main_6_1x4` 四个 tmux 会话。每个会话先跑 MVTec3D，等四组的指标、断点和要求的可视化全部通过检查，再在同一张空闲卡上从头训练 EyeCandies。两套数据均为 seed 1。任一组失败都会阻止下一套数据启动。
+
+MVTec3D 使用 `data/MVTec3D-processed`，结果在 `method/runs/mainline/`。EyeCandies 使用 `data/EyeCandies-processed`，结果在 `method/runs/eyecandies/mainline/`。EyeCandies 的类别按英文名排列，前六类为 CandyCane、ChocolateCookie、ChocolatePraline、Confetto、GummyBear、HazelnutTruffle，后四类依次是 LicoriceSandwich、Lollipop、Marshmallow、PeppermintCandy。单独运行 EyeCandies 可用 `DATASET=eyecandies bash method/run_settings.sh 6-1x4`。两套数据的断点不可混用。
+
+两套数据的 `binary_qk_6-1x4_seed1/visualizations/stage_1` 到 `stage_4` 各自保存全部已见类别的测试样本。每张拼图从左到右为 RGB、真值、异常热图和叠加图。显示色阶取该阶段该类分数的 1% 至 99.95% 分位数，跨阶段比较请读取同名的 `_score.png`，将 16 位像素值乘以 2/65535。每个阶段的 `index.csv` 记录样本来源、类别、分数和文件位置。
+
+进度与错误记录在 `method/runs/mainline/batch_seed1/`。可用 `tmux attach -t main_6_1x4` 查看第四组。若该会话因异常退出，排除故障后从项目根目录用 `tmux new-session -d -s main_6_1x4 python3 method/mainline_batch.py --worker 6-1x4` 重新加入队列，自动恢复该组最新断点。其他组替换会话名和协议名即可。
+
 ### 快速验证
 
 从项目根目录运行。快速测试为 Stage 0 四步、Stage 1 三步，第三步剪枝。测试在内存中检查断点内容，临时指标单独写入，不覆盖实验结果。用 `test_training_state` 单独验证真实存盘和中断续训。
@@ -14,6 +24,7 @@
 ```bash
 # 服务器，真实 RGB-D 小样本、DINOv2 和 CUDA sign
 method/env/bin/python method/code/smoke_mainline.py
+method/env/bin/python method/code/smoke_mainline.py --dataset eyecandies
 # 本地，合成输入、小型解码器和解包参考实现
 python method/code/smoke_mainline.py --cpu
 # 检查四套正式命令，不启动训练
@@ -123,8 +134,8 @@ Both processed datasets are included:
 <package-root>/data/EyeCandies-processed/
 ```
 
-The continual scripts use MVTec3D. EyeCandies is included for separate
-experiments but is not used by these MVTec3D continual settings.
+The continual scripts default to MVTec3D. Set `DATASET=eyecandies` to train
+the same protocols on the processed EyeCandies split in a separate output tree.
 
 ## Category order and settings
 

@@ -1,4 +1,4 @@
-"""Replay-free MVTec3D continual training with jitter and class decoupling.
+"""Replay-free MVTec3D or EyeCandies continual training with class decoupling.
 
 Stage 0 is trained from random bottleneck/decoder/classifier initialisation on
 the base split. Incremental stages use the same shared model and a
@@ -37,6 +37,7 @@ from models import vit_encoder
 from models.uad_jitter_class import DinomalyRGBDJitterClass
 from models.vision_transformer import BinaryQKLinear, Block as VitBlock, LinearAttention2
 from optimizers import StableAdamW
+from stage_visuals import StageVisuals
 from taylor_channels import BLOCKS, KEEP, TaylorScores, compact_decoder
 from training_state import (
     ReplayableBatches, atomic_file, load_run, restore_rng, rng_state,
@@ -55,19 +56,30 @@ CATEGORIES = [
     "bagel", "cable_gland", "carrot", "cookie", "dowel", "foam",
     "peach", "potato", "rope", "tire",
 ]
-SETTING_TASKS = {
-    "10-0": [CATEGORIES],
-    "9-1": [CATEGORIES[:9], CATEGORIES[9:]],
-    "6-4": [CATEGORIES[:6], CATEGORIES[6:]],
-    "6-1x4": [CATEGORIES[:6], ["peach"], ["potato"], ["rope"], ["tire"]],
+DATASETS = {
+    "mvtec3d": tuple(CATEGORIES),
+    "eyecandies": (
+        "CandyCane", "ChocolateCookie", "ChocolatePraline", "Confetto", "GummyBear",
+        "HazelnutTruffle", "LicoriceSandwich", "Lollipop", "Marshmallow", "PeppermintCandy",
+    ),
 }
-CLASS_TO_INDEX = {name: index for index, name in enumerate(CATEGORIES)}
+# The two datasets have disjoint names. Each run uses its own ten classifier rows.
+CLASS_TO_INDEX = {name: i for names in DATASETS.values() for i, name in enumerate(names)}
 BINARY_QK_BLOCKS = range(1, 7)  # zero-based, independent of the MLP pruning schedule
 
 
-def tasks_for(setting):
-    """Return a private task list so callers cannot mutate the definitions."""
-    return [list(task) for task in SETTING_TASKS[setting]]
+def categories_for(dataset="mvtec3d"):
+    return list(DATASETS[dataset])
+
+
+def tasks_for(setting, dataset="mvtec3d"):
+    names = categories_for(dataset)
+    return {
+        "10-0": [names],
+        "9-1": [names[:9], names[9:]],
+        "6-4": [names[:6], names[6:]],
+        "6-1x4": [names[:6], *[[name] for name in names[6:]]],
+    }[setting]
 
 
 def setup_seed(seed: int) -> None:
@@ -92,10 +104,18 @@ def logger_for(output: Path) -> logging.Logger:
 
 
 def make_sets(args, categories, phase):
+    source = getattr(args, "dataset", "mvtec3d")
+    unknown = set(categories).difference(DATASETS[source])
+    if unknown:
+        raise ValueError(f"Unexpected categories for {source}: {sorted(unknown)}")
     datasets = build_category_datasets(
         args.data_path, categories, phase, args.image_size, args.crop_size
     )
     for category, dataset in zip(categories, datasets):
+        if source == "eyecandies":
+            labels = {item[3] for item in dataset.samples}
+            if labels != ({0} if phase == "train" else {0, 1}):
+                raise ValueError(f"Unexpected labels for {category}/{phase}: {labels}")
         dataset.class_index = CLASS_TO_INDEX[category]
     return datasets
 
@@ -148,7 +168,7 @@ def build_model(args, device, pruning=None):
         bottleneck=bottleneck,
         decoder=decoder,
         embed_dim=embed_dim,
-        num_classes=len(CATEGORIES),
+        num_classes=len(DATASETS[getattr(args, "dataset", "mvtec3d")]),
         feature_jitter_scale=args.feature_jitter_scale,
         feature_jitter_prob=args.feature_jitter_prob,
         target_layers=list(range(2, 10)),
@@ -250,7 +270,7 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
     prune = stage == 0 and (args.prune_mode in KEEP or args.prune_mode == "shared")
     soft = stage > 0 and args.regularization == "soft"
     classifier_anchor = model.classifier.weight.detach().clone()
-    protected = torch.ones(len(CATEGORIES), dtype=torch.bool, device=args.device)
+    protected = torch.ones(model.classifier.out_features, dtype=torch.bool, device=args.device)
     protected[[CLASS_TO_INDEX[name] for name in current]] = False
     protected_rows = protected.nonzero(as_tuple=True)[0]
     protected_ok = torch.ones((), dtype=torch.bool, device=args.device)
@@ -451,6 +471,12 @@ def evaluate(model, datasets, categories, seen, args, stage, output_dir, logger,
 
 
 def _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger):
+    visuals = None
+    # Deployment benchmark calls do not have a training output directory.
+    if (getattr(args, "setting", None) == "6-1x4" and 1 <= stage <= 4
+            and getattr(args, "output_dir", None) and output_dir == Path(args.output_dir)):
+        visuals = StageVisuals(output_dir, stage)
+        class_names = {CLASS_TO_INDEX[name]: name for name in seen}
     gaussian = get_gaussian_kernel(kernel_size=5, sigma=4).to(args.device)
     active = torch.tensor([CLASS_TO_INDEX[name] for name in seen], device=args.device)
     rows = []
@@ -461,8 +487,8 @@ def _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger
         )
         gt_px, pred_px, gt_im, pred_im = [], [], [], []
         correct = total = 0
-        for image, mask, label, _, class_index in loader:
-            image = image.to(args.device, non_blocking=True)
+        for inputs, mask, label, paths, class_index in loader:
+            image = inputs.to(args.device, non_blocking=True)
             output = model(image, disable_jitter=True)
             anomaly = cal_anomaly_maps(output["en"], output["de"], image.shape[-1])[0]
             if args.metric_size:
@@ -482,9 +508,13 @@ def _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger
             pred_px.append(anomaly[:, 0].cpu().numpy())
             gt_im.append(label.numpy())
             pred_im.append(image_score.cpu().numpy())
+            if visuals is not None:
+                visuals.collect(inputs, paths, [class_names[i] for i in predicted.tolist()], mask.shape[-2:])
 
         true_px, score_px = np.concatenate(gt_px), np.concatenate(pred_px)
         true_im, score_im = np.concatenate(gt_im), np.concatenate(pred_im)
+        if visuals is not None:
+            visuals.save_class(category, true_px, score_px, true_im, score_im)
         row = {
             "stage": stage,
             "class": category,
@@ -508,6 +538,9 @@ def _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger
         "eval stage=%d Mean I=%.4f P=%.4f AUPRO=%.4f cls=%.4f",
         stage, mean["i_auroc"], mean["p_auroc"], mean["aupro"], mean["class_acc"],
     )
+    if visuals is not None:
+        visuals.finish()
+        logger.info("eval stage=%d saved %d visualizations under %s", stage, len(visuals.rows), visuals.root)
     write_metrics(output_dir / "metrics.csv", stage, rows)
     return rows
 
@@ -550,7 +583,11 @@ def build_bank(model, args):
 def main(args):
     setup_seed(args.seed)
     args.device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    tasks = tasks_for(args.setting)
+    categories = categories_for(args.dataset)
+    tasks = tasks_for(args.setting, args.dataset)
+    if args.data_path is None:
+        args.data_path = (str(Path(__file__).resolve().parents[2] / "data/EyeCandies-processed")
+                          if args.dataset == "eyecandies" else "/root/autodl-tmp/MVTec3D-dinomaly2-processed")
     output_dir = Path(args.output_dir)
     if args.regularization == "soft":
         weights = (args.lambda_cfns, args.lambda_dsns)
@@ -568,6 +605,7 @@ def main(args):
     if args.save_every < 0 or args.log_every <= 0:
         raise ValueError("Invalid checkpoint or log interval")
     logger = logger_for(output_dir)
+    logger.info("dataset=%s root=%s tasks=%s", args.dataset, args.data_path, tasks)
     if args.regularization == "soft":
         logger.info("incremental regularization=soft lambda_cfns=%g lambda_dsns=%g hard_projection=off",
                     args.lambda_cfns, args.lambda_dsns)
@@ -632,7 +670,7 @@ def main(args):
                     return
             state = None
 
-    all_test = None if args.prune_mode == "shared" else make_sets(args, CATEGORIES, "test")
+    all_test = None if args.prune_mode == "shared" else make_sets(args, categories, "test")
     for stage in range(start_stage, len(tasks)):
         current = tasks[stage]
         seen.extend(current)
@@ -658,7 +696,7 @@ def main(args):
 
         if args.prune_mode in KEEP and model.pruning["width"] != KEEP[args.prune_mode]:
             raise RuntimeError("Taylor pruning did not complete before evaluation")
-        seen_test = [all_test[CATEGORIES.index(name)] for name in seen]
+        seen_test = [all_test[CLASS_TO_INDEX[name]] for name in seen]
         evaluate(model, seen_test, seen, seen, args, stage, output_dir, logger, args.binary_qk)
 
         configure_continual_trainability(model)
@@ -692,10 +730,11 @@ def main(args):
 def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--setting", choices=tuple(SETTING_TASKS), default="6-1x4",
+        "--setting", choices=("10-0", "9-1", "6-4", "6-1x4"), default="6-1x4",
         help="continual class split; 6-1x4 is the verified configuration",
     )
-    parser.add_argument("--data-path", default="/root/autodl-tmp/MVTec3D-dinomaly2-processed")
+    parser.add_argument("--dataset", choices=tuple(DATASETS), default="mvtec3d")
+    parser.add_argument("--data-path", help="Root of the selected processed RGB-D dataset")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--backbone", default="dinov2reg_vit_base_14")
     parser.add_argument("--device", default="cuda:0")

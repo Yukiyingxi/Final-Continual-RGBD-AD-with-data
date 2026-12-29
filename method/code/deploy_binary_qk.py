@@ -413,9 +413,9 @@ def evaluate_pair(qat, packed, datasets, seen, args, stage, dest, opts):
 
 def run_stage(setting, stage, path, dest, opts):
     import train_mvtec3d_jitter_class_continual as train
-    tr_tasks = train.tasks_for(setting)
-    seen = [name for task in tr_tasks[:stage+1] for name in task]
     state = torch.load(path, map_location="cpu", weights_only=True)
+    tr_tasks = train.tasks_for(setting, state.get("config", {}).get("dataset", "mvtec3d"))
+    seen = [name for task in tr_tasks[:stage+1] for name in task]
     config = check_source(state, setting, stage, seen)
     tr_args = argparse.Namespace(**dict(config, device=torch.device("cuda:0"),
                                         data_path=str(opts.data), workers=opts.workers))

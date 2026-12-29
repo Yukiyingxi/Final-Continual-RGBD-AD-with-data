@@ -5,7 +5,16 @@ METHOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_DIR="$(cd "${METHOD_DIR}/.." && pwd)"
 CODE_DIR="${METHOD_DIR}/code"
 PYTHON="${METHOD_DIR}/env/bin/python"
-DATA_DIR="${PACKAGE_DIR}/data/MVTec3D-processed"
+DATASET="${DATASET:-mvtec3d}"
+RUNS_DIR="${METHOD_DIR}/runs"
+case "$DATASET" in
+  mvtec3d) DATA_DIR="${PACKAGE_DIR}/data/MVTec3D-processed" ;;
+  eyecandies)
+    DATA_DIR="${PACKAGE_DIR}/data/EyeCandies-processed"
+    RUNS_DIR="${RUNS_DIR}/eyecandies"
+    ;;
+  *) echo "Expected DATASET=mvtec3d or eyecandies" >&2; exit 2 ;;
+esac
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_MODE="${PRUNE_MODE:-mainline}"
 if [[ "$PRUNE_MODE" == mainline || "$PRUNE_MODE" == baseline ]]; then
@@ -63,6 +72,9 @@ usage() {
   cat <<'EOF'
 Usage: bash method/run_settings.sh {10-0|9-1|6-4|6-1x4|all}
 
+DATASET=mvtec3d (default) or eyecandies. EyeCandies has its own output tree.
+6-1x4 writes per-image panels and scores for each incremental stage.
+
 Settings:
   10-0    Train all ten categories jointly in one stage.
   9-1     Train the first nine categories, then add tire.
@@ -114,7 +126,7 @@ output_for() {
   if [[ "${SMOKE}" == 1 ]]; then prefix="smoke_${prefix}"; fi
   if [[ "$2" == mainline ]]; then prefix="mainline/${prefix}"; fi
   if [[ "$W1_TRAIN_KERNEL" != qat ]]; then prefix="w1train_${W1_TRAIN_KERNEL}/${prefix}"; fi
-  printf '%s/runs/%s%s_seed%s' "${METHOD_DIR}" "${prefix}" "$1" "${SEED}"
+  printf '%s/%s%s_seed%s' "${RUNS_DIR}" "${prefix}" "$1" "${SEED}"
 }
 
 run_one() {
@@ -125,7 +137,7 @@ run_one() {
   local -a command=(
     "${PYTHON}" train_mvtec3d_jitter_class_continual.py
     --setting "${setting}" --prune-mode "${mode}"
-    --data-path "${DATA_DIR}"
+    --dataset "${DATASET}" --data-path "${DATA_DIR}"
     --output-dir "${output_dir}"
     --backbone dinov2reg_vit_base_14
     --device cuda:0
