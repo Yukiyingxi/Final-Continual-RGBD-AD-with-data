@@ -108,6 +108,9 @@ def training_config(args):
 
 def check_config(args, saved, *, shared=False):
     current = training_config(args)
+    saved = dict(saved)
+    saved.setdefault("binary_qk", False)
+    saved.setdefault("w1_train_kernel", "qat")
     # These options affect only incremental stages. Never change them on resume.
     if shared:
         saved = dict(saved)
@@ -121,7 +124,7 @@ def check_config(args, saved, *, shared=False):
 
 def load_b4_stage0(args, tasks):
     path = Path(args.from_b4_stage0)
-    if args.regularization != "soft" or args.prune_mode not in (None, "b4"):
+    if args.binary_qk or args.regularization != "soft" or args.prune_mode not in (None, "b4"):
         raise ValueError("B4 Stage 0 import requires B4 with soft regularization")
     if path.parent.resolve() == Path(args.output_dir).resolve():
         raise ValueError("Use a separate output directory for B4 + soft regularization")
@@ -155,6 +158,14 @@ def latest_checkpoint(folder):
 
 
 def load_run(args, tasks):
+    if args.w1_train_kernel != "qat" and not args.binary_qk:
+        raise ValueError("Packed training requires --binary-qk")
+    if args.binary_qk:
+        args.prune_mode = args.prune_mode or "baseline"
+        joint = (args.prune_mode == "b4" and args.regularization == "soft"
+                 and args.w1_train_kernel == "qat")
+        if args.from_shared or args.from_b4_stage0 or (args.prune_mode != "baseline" and not joint):
+            raise ValueError("Binary QK supports dense controls or independent B4 + soft + QAT")
     folder = Path(args.output_dir)
     latest = latest_checkpoint(folder)
     previous = folder / "args.json"
@@ -165,6 +176,8 @@ def load_run(args, tasks):
     if latest is None and previous.exists() and (args.resume == "auto" or args.from_shared):
         # The process may have died before the first periodic checkpoint.
         saved = json.loads(previous.read_text(encoding="utf-8"))
+        saved.setdefault("binary_qk", False)
+        saved.setdefault("w1_train_kernel", "qat")
         args.prune_mode = args.prune_mode or saved["prune_mode"]
         options = dict(training_config(args), setting=args.setting, prune_mode=args.prune_mode)
         if (any(saved.get(k) != v for k, v in options.items()) or
@@ -201,11 +214,29 @@ def load_run(args, tasks):
         return None
 
     state = torch.load(path, map_location="cpu", weights_only=True)
+    # A legacy checkpoint has the same QKV shapes, but uses floating-point weights.
+    saved_binary = state.get("config", {}).get("binary_qk", False)
+    if saved_binary != args.binary_qk:
+        raise ValueError("Binary QK mode differs from checkpoint")
+    if state.get("config", {}).get("w1_train_kernel", "qat") != args.w1_train_kernel:
+        raise ValueError("QK training kernel differs from checkpoint")
     if "config" in state:
         check_config(args, state["config"], shared=bool(args.from_shared))
     elif args.regularization == "soft":
         raise ValueError("Cannot establish the regularization mode of a legacy checkpoint")
     pruning = state.setdefault("pruning", {"mode": "baseline", "width": 3072})
+    if args.binary_qk and pruning["mode"] == "b4":
+        compact = (state.get("kind") == "stage" or state["stage"] > 0
+                   or state.get("iteration", 0) > args.prune_at)
+        expected_width = KEEP["b4"] if compact else 3072
+        if pruning["width"] != expected_width:
+            raise ValueError("B4 checkpoint width does not match its stage or iteration")
+        if compact:
+            for i in BLOCKS:
+                scores = pruning["scores"][i]
+                if scores.shape != (3072,) or not torch.equal(
+                        pruning["masks"][i], channel_mask(scores, expected_width)):
+                    raise ValueError(f"Invalid Taylor mask at block {i + 1}")
     if pruning["mode"] == "b3" and pruning["width"] == 2304:
         pruning["mode"] = "scratch2304"  # Legacy narrow-from-start control.
     if args.from_shared:

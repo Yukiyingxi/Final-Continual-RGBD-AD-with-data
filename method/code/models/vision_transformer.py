@@ -256,14 +256,41 @@ class LinearAttention(nn.Module):
         return x, attn
 
 
+class BinaryQKLinear(nn.Linear):
+    """Fused QKV projection with full-precision master weights and V rows.
+
+    Keep nn.Linear's parameter names and module hooks for continual projection.
+    The default uses the original QAT path. Packed training keeps the same STE.
+    """
+    def __init__(self, dim, bias=True):
+        super().__init__(dim, 3 * dim, bias=bias)
+        self.w1_kernel = "qat"
+
+    def forward(self, x):
+        if self.w1_kernel != "qat":
+            from w1_ops import packed_projection
+            return packed_projection(x, self.weight, self.bias, self.w1_kernel)
+        qk, v = self.weight.split((2 * self.in_features, self.in_features), dim=0)
+        with torch.no_grad():
+            scale = qk.abs().mean(dim=1, keepdim=True)
+            binary = torch.where(qk >= 0, scale, -scale)
+        if torch.is_grad_enabled() and qk.requires_grad:
+            # Clipped identity STE for the whole quantizer, including the scale.
+            proxy = qk.clamp(-1, 1)
+            binary = binary + (proxy - proxy.detach())
+        return F.linear(x, torch.cat((binary, v), dim=0), self.bias)
+
+
 class LinearAttention2(nn.Module):
-    def __init__(self, dim, num_heads=8, qkv_bias=False, qk_scale=None, attn_drop=0., proj_drop=0., eps=0):
+    def __init__(self, dim, num_heads=8, qkv_bias=False, qk_scale=None, attn_drop=0., proj_drop=0.,
+                 eps=0, binary_qk=False):
         super().__init__()
         self.num_heads = num_heads
         head_dim = dim // num_heads
         self.scale = qk_scale or head_dim ** -0.5
 
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.qkv = (BinaryQKLinear(dim, bias=qkv_bias) if binary_qk
+                    else nn.Linear(dim, dim * 3, bias=qkv_bias))
         self.attn_drop = nn.Dropout(attn_drop)
 
         self.proj = nn.Linear(dim, dim)

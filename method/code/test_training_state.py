@@ -23,6 +23,9 @@ class TinyBlock(nn.Module):
         self.mlp.fc2 = nn.Linear(width, 4)
 
     def forward(self, x):
+        if hasattr(self, "attn"):
+            tokens = torch.stack((x, -x), dim=1)
+            x = x + self.attn(tokens)[0][:, 0]
         h = torch.nn.functional.dropout(
             torch.nn.functional.gelu(self.mlp.fc1(x)), 0.2, self.training
         )
@@ -36,6 +39,10 @@ def tiny_model(args, device, pruning=None):
     model.decoder = nn.ModuleList([
         TinyBlock(model.pruning["width"] if i in train.BLOCKS else 3072) for i in range(8)
     ])
+    if args.binary_qk:
+        for i, block in enumerate(model.decoder):
+            block.attn = train.LinearAttention2(
+                4, 2, eps=1e-8, binary_qk=i in train.BINARY_QK_BLOCKS)
     model.classifier = nn.Linear(4, 10, bias=False)
     model.feature_jitter_scale = model.feature_jitter_prob = 0
     return model.to(device)
@@ -175,6 +182,75 @@ class ResumeTest(unittest.TestCase):
                         "--from-b4-stage0", str(source))
         copied = self.read(self.root / "joint/stage_0_checkpoint.pth")
         torch.testing.assert_close(copied["model"], self.read(source)["model"], rtol=0, atol=0)
+
+    def test_binary_qk_resume_and_isolation(self):
+        options = ("--binary-qk", "--log-every", "1")
+        with self.assertRaises(ValueError):
+            self.launch("wrong", "b4", *options)
+        with self.assertRaises(ValueError):
+            self.launch("wrong", "baseline", *options, "--from-shared", "pre_prune.pth")
+        self.launch("fp", "baseline", "--stop-after-stage", "0")
+        with self.assertRaisesRegex(ValueError, "Binary QK"):
+            self.launch("fp", "baseline", *options, "--resume", "auto")
+        with patch.object(train, "TaylorScores", side_effect=AssertionError("unexpected pruning")):
+            reference = self.read(self.launch("ref", "baseline", *options))
+            with self.assertRaises(Interrupted):
+                self.launch("qk", "baseline", *options, interrupt=(1, 2))
+            with self.assertRaisesRegex(ValueError, "Binary QK"):
+                self.launch("qk", "baseline", "--resume", "auto")
+            with self.assertRaisesRegex(ValueError, "kernel differs"):
+                self.launch("qk", "baseline", *options, "--w1-train-kernel", "dot", "--resume", "auto")
+            # Old I checkpoints predate the kernel option.
+            path = self.root / "qk/latest.pth"
+            old = self.read(path)
+            self.assertEqual(old["config"].pop("w1_train_kernel"), "qat")
+            save_state(old, path)
+            resumed = self.read(self.launch("qk", "baseline", *options, "--resume", "auto"))
+        self.assertEqual(resumed["pruning"], {"mode": "baseline", "width": 3072})
+        self.assertTrue(resumed["config"]["binary_qk"])
+        for field in ("model", "joint_cfns_dsns"):
+            torch.testing.assert_close(reference[field], resumed[field], rtol=0, atol=0)
+        stage0 = self.read(self.root / "qk/stage_0_checkpoint.pth")["model"]
+        self.assertTrue(torch.equal(stage0["classifier.weight"][:6],
+                                    resumed["model"]["classifier.weight"][:6]))
+        self.assertFalse(torch.equal(stage0["classifier.weight"][6:],
+                                     resumed["model"]["classifier.weight"][6:]))
+
+    def test_packed_options_and_resume_classifier_guard(self):
+        with self.assertRaisesRegex(ValueError, "requires --binary-qk"):
+            self.launch("invalid", "baseline", "--w1-train-kernel", "sign")
+        with self.assertRaises(Interrupted):
+            self.launch("guard", "baseline", "--binary-qk", interrupt=(1, 2))
+        path = self.root / "guard/latest.pth"
+        state = self.read(path)
+        state["model"]["classifier.weight"][0].add_(1)
+        save_state(state, path)
+        with self.assertRaisesRegex(ValueError, "Protected classifier rows"):
+            self.launch("guard", "baseline", "--binary-qk", "--resume", "auto")
+
+    def test_mainline_resume_across_pruning_and_soft_update(self):
+        opts = ("--binary-qk", "--regularization", "soft", "--setting", "6-1x4",
+                "--stop-after-stage", "1")
+        with self.assertRaises(ValueError):
+            self.launch("bad", "b4", *opts, "--from-b4-stage0", "unrelated.pth")
+        with self.assertRaises(ValueError):
+            self.launch("bad", "b4", *opts, "--w1-train-kernel", "dot")
+        with patch.object(train.JointCFNSDSNS, "hard_project_parameters",
+                          side_effect=AssertionError("hard projection in mainline")):
+            ref = self.read(self.launch("joint", "b4", *opts))
+            resume = ()
+            for point in [(0, 7), (0, 9), (1, 3)]:
+                with self.assertRaises(Interrupted):
+                    self.launch("again", "b4", *opts, *resume, interrupt=point)
+                resume = ("--resume", "auto")
+            actual = self.read(self.launch("again", "b4", *opts, *resume))
+        for key in ("model", "joint_cfns_dsns"):
+            torch.testing.assert_close(ref[key], actual[key], rtol=0, atol=0)
+        self.assertEqual(actual["pruning"]["width"], 1536)
+        self.assertGreater(actual["diagnostics"]["cfns_right"], 0)
+        base = self.read(self.root / "again/stage_0_checkpoint.pth")
+        changed = (base["model"]["classifier.weight"] != actual["model"]["classifier.weight"])
+        self.assertEqual(changed.any(1).nonzero().flatten().tolist(), [6])
 
     def test_shared_fork_and_resume(self):
         reference = self.read(self.launch("reference", "b3"))

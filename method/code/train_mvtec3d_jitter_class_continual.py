@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import random
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,7 @@ from dataset_rgbd_xyz import build_category_datasets
 from joint_cfns_dsns_v2 import JointCFNSDSNS
 from models import vit_encoder
 from models.uad_jitter_class import DinomalyRGBDJitterClass
-from models.vision_transformer import Block as VitBlock, LinearAttention2
+from models.vision_transformer import BinaryQKLinear, Block as VitBlock, LinearAttention2
 from optimizers import StableAdamW
 from taylor_channels import BLOCKS, KEEP, TaylorScores, compact_decoder
 from training_state import (
@@ -61,6 +62,7 @@ SETTING_TASKS = {
     "6-1x4": [CATEGORIES[:6], ["peach"], ["potato"], ["rope"], ["tire"]],
 }
 CLASS_TO_INDEX = {name: index for index, name in enumerate(CATEGORIES)}
+BINARY_QK_BLOCKS = range(1, 7)  # zero-based, independent of the MLP pruning schedule
 
 
 def tasks_for(setting):
@@ -99,6 +101,17 @@ def make_sets(args, categories, phase):
 
 
 def build_model(args, device, pruning=None):
+    binary_qk = getattr(args, "binary_qk", False)
+    kernel = getattr(args, "w1_train_kernel", "qat")
+    if kernel != "qat" and not binary_qk:
+        raise ValueError("Packed training requires --binary-qk")
+    if binary_qk:
+        mode = args.prune_mode or "baseline"
+        if mode != "baseline" and not (mode == "b4" and args.regularization == "soft" and kernel == "qat"):
+            raise ValueError("Binary QK supports dense controls or B4 with soft regularization and QAT")
+        widths = (3072, KEEP["b4"]) if mode == "b4" else (3072,)
+        if pruning and (pruning["mode"] != mode or pruning["width"] not in widths):
+            raise ValueError("Incompatible binary QK checkpoint topology")
     encoder = vit_encoder.load(args.backbone)
     if "base" not in args.backbone:
         raise ValueError("The audited configuration requires DINOv2 ViT-B/14")
@@ -122,10 +135,14 @@ def build_model(args, device, pruning=None):
             mlp_ratio=pruning["width"] / embed_dim if i in BLOCKS else 4.0,
             qkv_bias=True,
             norm_layer=lambda dim: nn.LayerNorm(dim, eps=1e-8),
-            attn=lambda *a, **kw: LinearAttention2(*a, eps=args.linear_attention_eps, **kw),
+            attn=partial(LinearAttention2, eps=args.linear_attention_eps,
+                         binary_qk=binary_qk and i in BINARY_QK_BLOCKS),
         )
         for i in range(8)
     ])
+    if binary_qk:
+        for i in BINARY_QK_BLOCKS:
+            decoder[i].attn.qkv.w1_kernel = kernel
     model = DinomalyRGBDJitterClass(
         encoder=encoder,
         bottleneck=bottleneck,
@@ -235,6 +252,8 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
     classifier_anchor = model.classifier.weight.detach().clone()
     protected = torch.ones(len(CATEGORIES), dtype=torch.bool, device=args.device)
     protected[[CLASS_TO_INDEX[name] for name in current]] = False
+    protected_rows = protected.nonzero(as_tuple=True)[0]
+    protected_ok = torch.ones((), dtype=torch.bool, device=args.device)
     if stage > 0:
         if bank is None:
             raise AssertionError("incremental stage requires a populated joint null-space bank")
@@ -249,6 +268,8 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
         optimizer.load_state_dict(resume["optimizer"])
         scheduler.load_state_dict(resume["scheduler"])
         classifier_anchor.copy_(resume["classifier_anchor"])
+        if not torch.equal(model.classifier.weight[protected], classifier_anchor[protected]):
+            raise ValueError("Protected classifier rows changed before resume")
         if prune and resume["taylor"]:
             scorer = TaylorScores(model.decoder)
             scorer.load_state_dict(resume["taylor"])
@@ -257,7 +278,11 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
         # Drop CPU copies of parameters and optimizer moments before training.
         resume.clear()
 
+    protected_weights = classifier_anchor.index_select(0, protected_rows)
+
     def snapshot(kind):
+        if not protected_ok.item():
+            raise AssertionError("Protected classifier rows changed before checkpoint")
         path = Path(args.output_dir) / f"{kind}.pth"
         save_state({
             "kind": kind, "setting": args.setting, "config": training_config(args),
@@ -308,13 +333,17 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
             nn.utils.clip_grad_norm_(parameters, max_norm=0.1)
             optimizer.step()
             with torch.no_grad():
-                # Advanced indexing returns a copy. Assign into the parameter itself.
-                model.classifier.weight[protected] = classifier_anchor[protected]
+                if protected_rows.numel():
+                    model.classifier.weight.index_copy_(0, protected_rows, protected_weights)
             batches.consumed += 1
             iteration += 1
             audit = iteration == 1 or iteration % args.log_every == 0 or iteration == total_iters
             if stage > 0 and not soft:
                 diagnostics = bank.hard_project_parameters(compute_diagnostics=audit)
+            # Check every step, synchronizing the result only at audit boundaries.
+            if protected_rows.numel():
+                actual = model.classifier.weight.detach().index_select(0, protected_rows)
+                protected_ok.logical_and_((actual == protected_weights).all())
             scheduler.step()
             if audit:
                 left = right = dsns = 0.0
@@ -347,7 +376,7 @@ def train_stage(model, parameters, bank, datasets, current, seen, stage, total_i
                     stage, epoch, iteration, total_iters, loss, reconstruction,
                     classification, ratio, left, right, dsns,
                 )
-                if not torch.equal(model.classifier.weight[protected], classifier_anchor[protected]):
+                if not protected_ok.item():
                     raise AssertionError("Protected classifier rows changed")
             del output, loss, task, reg, reconstruction, classification
 
@@ -402,8 +431,26 @@ def collect_bank(model, bank, datasets, seen, args, logger):
 
 
 @torch.no_grad()
-def evaluate(model, datasets, categories, seen, args, stage, output_dir, logger):
+def evaluate(model, datasets, categories, seen, args, stage, output_dir, logger, pack_qk=False):
+    """Pack once per stage. Deployment comparisons pass their own prepared models."""
     model.eval()
+    original = []
+    try:
+        if pack_qk:
+            from packed_qk import PackedQKV
+            for i in BINARY_QK_BLOCKS:
+                attn = model.decoder[i].attn
+                original.append((attn, attn.qkv))
+                attn.qkv = PackedQKV.convert(attn.qkv, "sign")
+            logger.info("stage=%d QK inference=W1A32 kernel=sign blocks=2-7", stage)
+        return _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger)
+    finally:
+        # Bank collection needs the same trainable QAT modules and hooks, even in eval mode.
+        for attn, qkv in original:
+            attn.qkv = qkv
+
+
+def _evaluate(model, datasets, categories, seen, args, stage, output_dir, logger):
     gaussian = get_gaussian_kernel(kernel_size=5, sigma=4).to(args.device)
     active = torch.tensor([CLASS_TO_INDEX[name] for name in seen], device=args.device)
     rows = []
@@ -510,6 +557,11 @@ def main(args):
         if not all(math.isfinite(w) and w >= 0 for w in weights) or not any(weights):
             raise ValueError("Soft weights must be finite, nonnegative and not both zero")
     state = load_run(args, tasks)
+    if args.w1_train_kernel != "qat":
+        if args.device.type != "cuda":
+            raise RuntimeError("Packed Q/K training requires CUDA and Triton")
+        import w1_triton  # Fail before creating run metadata if Triton is missing.
+        torch.backends.cuda.matmul.allow_tf32 = False
     if args.prune_mode in KEEP or args.prune_mode == "shared":
         if not 0 < args.score_iters <= args.prune_at < args.base_iters:
             raise ValueError("Expected 0 < score-iters <= prune-at < base-iters")
@@ -536,6 +588,7 @@ def main(args):
         with atomic_file(output_dir / "args.json", mode="w") as handle:
             json.dump({
                 **vars(args), "device": str(args.device), "tasks": tasks,
+                "classifier_restore": "stage_anchor_index_copy_checked_v1",
                 "fusion": {"rgb": 0.5, "depth": 0.5},
                 "replay_samples": 0, "ibfm": False,
             }, handle, indent=2)
@@ -543,6 +596,16 @@ def main(args):
     model = build_model(args, args.device, pruning)
     logger.info("prune_mode=%s initial MLP widths=%s", args.prune_mode,
                 [b.mlp.fc1.out_features for b in model.decoder])
+    if args.binary_qk:
+        blocks = [i + 1 for i, b in enumerate(model.decoder)
+                  if isinstance(b.attn.qkv, BinaryQKLinear)]
+        if blocks != [i + 1 for i in BINARY_QK_BLOCKS] or any(
+                b.mlp.fc1.out_features != b.mlp.fc2.in_features or
+                b.mlp.fc1.out_features != (model.pruning["width"] if i in BLOCKS else 3072)
+                for i, b in enumerate(model.decoder)):
+            raise AssertionError("Unexpected binary QK blocks or MLP widths")
+        logger.info("binary_qk blocks=%s (1-based) scale=row_absmean STE=clipped kernel=%s",
+                    blocks, args.w1_train_kernel)
     if count_classifier_heads(model) != 1:
         raise AssertionError("the protocol requires exactly one classifier head")
 
@@ -593,8 +656,10 @@ def main(args):
         if args.prune_mode == "shared":
             return
 
+        if args.prune_mode in KEEP and model.pruning["width"] != KEEP[args.prune_mode]:
+            raise RuntimeError("Taylor pruning did not complete before evaluation")
         seen_test = [all_test[CATEGORIES.index(name)] for name in seen]
-        rows = evaluate(model, seen_test, seen, seen, args, stage, output_dir, logger)
+        evaluate(model, seen_test, seen, seen, args, stage, output_dir, logger, args.binary_qk)
 
         configure_continual_trainability(model)
         if bank is None:
@@ -642,6 +707,10 @@ def build_parser():
     parser.add_argument("--collect-batch-size", type=int, default=4)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--base-iters", type=int, default=40000)
+    parser.add_argument("--binary-qk", action="store_true",
+                        help="Binarize decoder Q/K in blocks 2-7, with dense or B4 soft MLPs")
+    parser.add_argument("--w1-train-kernel", choices=("qat", "dot", "sign"), default="qat",
+                        help="Q/K forward and input gradient backend (dot/sign need CUDA FP32)")
     parser.add_argument("--prune-mode", choices=("baseline", *KEEP, "shared", "scratch2304"),
                         help="shared stops immediately before Taylor compaction")
     parser.add_argument("--prune-at", type=int, default=32000)
@@ -678,5 +747,10 @@ def build_parser():
 
 
 if __name__ == "__main__":
-    main(build_parser().parse_args())
+    args = build_parser().parse_args()
+    if args.binary_qk:
+        if torch.device(args.device).type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("1-bit Q/K evaluation requires CUDA and Triton")
+        import packed_qk_triton  # Check the kernel dependency before training.
+    main(args)
 

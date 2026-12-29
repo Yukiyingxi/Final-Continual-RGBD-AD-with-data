@@ -1,4 +1,4 @@
-"""Compare baseline and B1-B4 for the 392x392 RGB-D configuration.
+"""Compare baseline and B1-B4, or baseline and --binary-qk, at 392x392.
 
 --gpu times FP32 forward passes on synthetic input. Add --train to benchmark
 real Stage 0 updates with one cached MVTec3D batch on disposable models.
@@ -7,6 +7,7 @@ Neither path modifies checkpoints. Historical times are kept separate.
 import argparse
 import copy
 import gc
+import json
 from time import perf_counter
 import csv
 from datetime import datetime
@@ -19,17 +20,23 @@ CODE = Path(__file__).resolve().parent
 SETTINGS = {"10-0": 0, "9-1": 1, "6-4": 1, "6-1x4": 4}
 STEP = re.compile(r"stage=(\d+) epoch=\d+ iter=(\d+)/(\d+)")
 WIDTHS = {"baseline": 3072, "b1": 2688, "b2": 2304, "b3": 1920, "b4": 1536}
+QK_MODES = ("baseline", "binary_qk")
+PACKED_MODES = ("dot", "sign")
+
+
+def hidden_width(mode):
+    return 3072 if mode in PACKED_MODES or mode == "binary_qk" else WIDTHS[mode]
 
 
 def widths(mode):
-    return [3072] + [WIDTHS[mode]] * 6 + [3072]
+    return [3072] + [hidden_width(mode)] * 6 + [3072]
 
 
 def costs(mode):
     _, decoder, full = major_macs(widths(mode))
     # Total registered parameters, including frozen and unused encoder layers.
     # Each dropped channel removes fc1 row + bias and fc2 column.
-    removed = 6 * (3072 - WIDTHS[mode]) * (2 * 768 + 1)
+    removed = 6 * (3072 - hidden_width(mode)) * (2 * 768 + 1)
     return dict(mode=mode, decoder_gflops=decoder * 2 / 1e9,
                 full_gflops=full * 2 / 1e9, params_M=(146640640 - removed) / 1e6)
 
@@ -46,6 +53,19 @@ def major_macs(widths):
     # LinearAttention2: K^T V, Q(K^T V), and the normalization dot product.
     decoder = linear + len(widths) * n*d*(2*(d//12) + 1)
     return linear, decoder, encoder + neck + decoder + d*10
+
+
+def storage(mode):
+    # Payload only, no buffers, optimizer state, alignment or file metadata.
+    rows = 6 * 2 * 768
+    elements = rows * 768
+    dense = round(costs(mode)["params_M"] * 1e6) * 4
+    target = elements * 4
+    packed = elements // 8 + rows * 4 if mode == "binary_qk" or mode in PACKED_MODES else target
+    return dict(fp32_params_MiB=dense / 2**20, qk_rows=rows,
+                qk_payload_if_packed_MiB=packed / 2**20,
+                params_if_packed_MiB=(dense - target + packed) / 2**20,
+                potential_storage_drop_pct=round(100 * (target - packed) / dense, 4))
 
 
 def history(folder, final_stage):
@@ -67,6 +87,8 @@ def history(folder, final_stage):
         if "begin stage=0 " in line:
             times.clear()
             start, end = stamp, None
+        if "initial MLP widths=" in line:
+            widths = list(map(int, re.findall(r"\d+", line.split("MLP widths=")[1])))
         if "Taylor pruning complete" in line and "MLP widths=" in line:
             widths = list(map(int, re.findall(r"\d+", line.split("MLP widths=")[1])))
             times[32000] = stamp
@@ -85,6 +107,7 @@ def history(folder, final_stage):
            "post_ms_step": ms(32000, 40000), "wall_h": None}
     if not partial and start and end and end > start:
         row["wall_h"] = round((end - start).total_seconds()/3600, 3)
+        row["stage0_ms_step"] = ms(1000, 40000)
     if row["pre_ms_step"] and row["post_ms_step"]:
         row["post_vs_pre_drop_pct"] = round(100*(1-row["post_ms_step"]/row["pre_ms_step"]), 3)
     metrics = folder / "metrics.csv"
@@ -92,9 +115,68 @@ def history(folder, final_stage):
         with metrics.open(newline="", encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
                 if r["stage"] == str(final_stage) and r["class"] == "Mean":
-                    for key in ("i_auroc", "p_auroc", "p_aupr", "aupro"):
+                    for key in ("i_auroc", "i_aupr", "p_auroc", "p_aupr", "aupro", "class_acc"):
+                        if not r.get(key):
+                            continue
                         row[key] = round(float(r[key]), 6)
     return row
+
+
+def qk_history(root, modes=QK_MODES):
+    """Pair completed, uninterrupted runs by split. Never use a pruning boundary."""
+    rows = []
+    for setting, last in SETTINGS.items():
+        reference = None
+        qat = None
+        for mode in modes:
+            binary = mode != "baseline"
+            parent = root / f"w1train_{mode}" if mode in PACKED_MODES else root
+            folder = parent / (("binary_qk_" if binary else "") + setting + "_seed1")
+            row = history(folder, last)
+            if not row or not (folder / "args.json").is_file():
+                print("Missing training log or args:", folder)
+                continue
+            config = json.loads((folder / "args.json").read_text(encoding="utf-8"))
+            if (config.get("binary_qk", False) != binary or config.get("prune_mode") != "baseline"
+                    or config.get("w1_train_kernel", "qat") != (mode if mode in PACKED_MODES else "qat")
+                    or config.get("setting") != setting or config.get("from_shared")
+                    or row["widths"] != str(widths(mode))):
+                print("Skipping incompatible run:", folder.name)
+                continue
+            # No within-run pre/post comparison: QK is active from the first step.
+            metrics = ("i_auroc", "i_aupr", "p_auroc", "p_aupr", "aupro", "class_acc")
+            result = dict(mode=mode, setting=setting, run=str(folder.relative_to(root)),
+                          classifier_restore=config.get("classifier_restore", "legacy_unverified"),
+                          stage0_ms_step=row.get("stage0_ms_step"), wall_h=row.get("wall_h"))
+            result.update({k: row.get(k) for k in metrics})
+            keys = ("backbone", "batch_size", "crop_size", "image_size", "base_iters",
+                    "incremental_iters", "workers", "save_every", "seed", "collect_batches",
+                    "eval_batch_size", "collect_batch_size", "log_every", "learning_rate",
+                    "dropout", "feature_jitter_scale", "feature_jitter_prob", "class_loss_weight",
+                    "metric_size", "linear_attention_eps", "tasks", "cfns_energy", "dsns_energy",
+                    "cfns_rank", "dsns_rank", "cfns_rows", "dsns_rows", "rows_per_call")
+            signature = tuple(config.get(k) for k in keys)
+            if not binary:
+                reference = signature, result
+            elif reference and reference[0] == signature:
+                for key in ("stage0_ms_step", "wall_h"):
+                    if result[key] and reference[1][key]:
+                        result[key + "_drop_pct"] = round(100*(1-result[key]/reference[1][key]), 3)
+            if mode == "binary_qk":
+                qat = signature, result
+            elif mode in PACKED_MODES and qat and qat[0] == signature:
+                result["qat_classifier_restore"] = qat[1]["classifier_restore"]
+                if result["qat_classifier_restore"] != result["classifier_restore"]:
+                    print("Verify classifier restoration before comparing legacy results:", setting)
+                for key in metrics:
+                    if result[key] is not None and qat[1][key] is not None:
+                        result[key + "_delta_pp_vs_qat"] = round(100*(result[key]-qat[1][key]), 4)
+                for key in ("stage0_ms_step", "wall_h"):
+                    if result[key] and qat[1][key]:
+                        result[key + "_drop_pct_vs_qat"] = round(100*(1-result[key]/qat[1][key]), 3)
+            rows.append(result)
+            print(result)
+    return rows
 
 
 def show_history(root):
@@ -194,8 +276,8 @@ def measure_forward(model, image, args):
     return samples, peak
 
 
-def order(trial):
-    modes = list(WIDTHS)
+def order(trial, modes=WIDTHS):
+    modes = list(modes)
     offset = trial % len(modes)
     rotated = modes[offset:] + modes[:offset]
     return rotated if trial // len(modes) % 2 == 0 else rotated[::-1]
@@ -210,6 +292,8 @@ def benchmark(args, dest):
         raise SystemExit("Missing local DINOv2 ViT-B/14 reg4 weights")
     from train_mvtec3d_jitter_class_continual import build_model, setup_seed
     gpu = torch.cuda.get_device_name(0)
+    if args.w1_train_kernels:
+        torch.backends.cuda.matmul.allow_tf32 = False
     print(gpu, "torch", torch.__version__, "CUDA", torch.version.cuda,
           "TF32 matmul", torch.backends.cuda.matmul.allow_tf32)
     config = argparse.Namespace(backbone="dinov2reg_vit_base_14", dropout=0.4,
@@ -218,9 +302,22 @@ def benchmark(args, dest):
                                 class_loss_weight=1., image_size=448, crop_size=392,
                                 data_path=str(args.data_path))
     models = {}
-    for mode, width in WIDTHS.items():
+    for mode in args.modes:
         setup_seed(1)
-        model = build_model(config, "cpu", pruning={"mode": mode, "width": width})
+        config.binary_qk = mode == "binary_qk" or mode in PACKED_MODES
+        config.w1_train_kernel = mode if mode in PACKED_MODES else "qat"
+        config.prune_mode = "baseline" if config.binary_qk else mode
+        model = build_model(config, "cpu", pruning={"mode": config.prune_mode,
+                                                    "width": hidden_width(mode)})
+        if args.binary_qk:
+            from models.vision_transformer import BinaryQKLinear
+            blocks = [i + 1 for i, block in enumerate(model.decoder)
+                      if isinstance(block.attn.qkv, BinaryQKLinear)]
+            if blocks != ([2, 3, 4, 5, 6, 7] if config.binary_qk else []):
+                raise RuntimeError(f"{mode}: unexpected binary QK blocks {blocks}")
+            if any(model.decoder[i-1].attn.qkv.w1_kernel != config.w1_train_kernel for i in blocks):
+                raise RuntimeError(f"{mode}: wrong QK training kernel")
+            print(mode, "binary QK blocks:", blocks)
         if [b.mlp.fc1.out_features for b in model.decoder] != widths(mode):
             raise RuntimeError(f"Unexpected {mode} decoder widths")
         actual = sum(p.numel() for p in model.parameters())
@@ -228,15 +325,16 @@ def benchmark(args, dest):
             raise RuntimeError(f"{mode}: model changed, found {actual} parameters")
         models[mode] = model.eval()
 
-    print("FP32 synthetic forward only, no loading or heatmap postprocessing.")
+    if not args.w1_train_kernels:
+        print("FP32 synthetic forward only, no loading or heatmap postprocessing.")
     results, trials = [], []
-    for batch in args.batch:
+    for batch in ([] if args.w1_train_kernels else args.batch):
         setup_seed(1)
         x = torch.randn(batch, 6, 392, 392, device="cuda")
         latency = {mode: [] for mode in models}
         peaks = {mode: [] for mode in models}
         for trial in range(args.rounds):
-            for mode in order(trial):
+            for mode in order(trial, models):
                 samples, peak = measure_forward(models[mode], x, args)
                 peaks[mode].append(peak)
                 latency[mode].extend(samples)
@@ -260,8 +358,11 @@ def benchmark(args, dest):
         setup_seed(1)
         batch = training_batch(config, args.train_batch)
         for trial in range(args.rounds):
-            for mode in order(trial):
+            for mode in order(trial, models):
                 setup_seed(1 + trial)
+                config.binary_qk = mode == "binary_qk" or mode in PACKED_MODES
+                config.w1_train_kernel = mode if mode in PACKED_MODES else "qat"
+                config.prune_mode = "baseline" if config.binary_qk else mode
                 ms, peak = measure_train(models[mode], batch, config, args)
                 trials.append(dict(phase="train", mode=mode, batch=args.train_batch,
                                    trial=trial+1, mean_ms=ms, peak_bytes=peak))
@@ -275,10 +376,15 @@ def benchmark(args, dest):
     return trials
 
 
-def summary(trials):
+def summary(trials, modes=WIDTHS):
     rows = []
-    for mode in WIDTHS:
+    for mode in modes:
         row = costs(mode)
+        if any(m in PACKED_MODES for m in modes):
+            for key in ("decoder_gflops", "full_gflops"):
+                row[key + "_dense_equiv"] = row.pop(key)
+        if "binary_qk" in modes:
+            row.update(storage(mode))
         train = [r for r in trials if r["mode"] == mode and r["phase"] == "train"]
         infer = [r for r in trials if r["mode"] == mode and r["phase"] == "infer" and r["batch"] == 1]
         for group, time_key, peak_key in (
@@ -287,7 +393,17 @@ def summary(trials):
             row[time_key] = round(statistics.mean(r["mean_ms"] for r in group), 5) if group else None
             row[peak_key] = round(max(r["peak_bytes"] for r in group)/1e9, 7) if group else None
         row["train_batch"] = train[0]["batch"] if train else None
+        if train:
+            row["train_pairs_s"] = round(1000 * row["train_batch"] / row["train_ms_step"], 3)
         row["infer_batch"] = 1 if infer else None
+        if "binary_qk" in modes:
+            for key in ("train_ms_step", "train_peak_GB", "infer_ms_image", "infer_peak_GB"):
+                if row[key]:
+                    base = rows[0][key] if rows else row[key]
+                    row[key + "_drop_pct"] = round(100 * (1 - row[key] / base), 3)
+                    if mode in PACKED_MODES:
+                        qat = next(r[key] for r in rows if r["mode"] == "binary_qk")
+                        row[key + "_drop_pct_vs_qat"] = round(100 * (1 - row[key] / qat), 3)
         rows.append(row)
     return rows
 
@@ -307,7 +423,11 @@ def export(folder, name, rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=Path, default=CODE.parent / "runs")
+    parser.add_argument("--binary-qk", action="store_true",
+                        help="compare unpruned FP32 vs runtime QK binarization, blocks 2-7")
     parser.add_argument("--gpu", action="store_true", help="benchmark on first visible GPU")
+    parser.add_argument("--w1-train-kernels", choices=PACKED_MODES, nargs="+",
+                        help="Include packed training vs FP32 and QAT. Add --train for GPU timing.")
     parser.add_argument("--train", action="store_true", help="also run disposable training steps on GPU")
     parser.add_argument("--train-batch", type=int, default=16)
     parser.add_argument("--data-path", type=Path, default=CODE.parents[1] / "data/MVTec3D-processed")
@@ -316,15 +436,25 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=len(WIDTHS))
     options = parser.parse_args()
+    options.modes = QK_MODES if options.binary_qk else WIDTHS
+    if options.w1_train_kernels:
+        options.binary_qk = True
+        options.modes = QK_MODES + tuple(dict.fromkeys(options.w1_train_kernels))
+        if options.gpu and not options.train:
+            parser.error("Use --train for W1 timing or deploy_binary_qk.py for packed inference")
     if min(options.batch + [options.steps, options.warmup, options.rounds, options.train_batch]) < 1:
         parser.error("All timing arguments must be positive")
     root = options.runs.resolve()
     dest = root / ("efficiency_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
     options.data_path = options.data_path.resolve()
     print("392x392 per RGB-D pair. Major ops only. 1 MAC = 2 FLOPs. 1 GB = 10^9 bytes.")
-    export(dest, "training.csv", show_history(root))
+    if options.binary_qk:
+        print("FLOPs are dense equivalents. Packed payload estimates exclude training master weights.")
+        print("Positive drop = saving vs FP32. Columns ending _vs_qat use original QAT as reference.")
+        print("Stage 0 log timing: steps 1000-40000. Wall time includes eval, basis collection and saves.")
+    export(dest, "training.csv", qk_history(root, options.modes) if options.binary_qk else show_history(root))
     trials = benchmark(options, dest) if options.gpu or options.train else []
-    rows = summary(trials)
+    rows = summary(trials, options.modes)
     for row in rows:
         print(row)
     export(dest, "efficiency.csv", rows)
